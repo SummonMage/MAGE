@@ -658,17 +658,23 @@ pub fn review(dir: &Path, entry: &Value) -> Review {
             }
         }
     }
-    let mut mcp: Vec<String> = components
-        .mcp
-        .iter()
-        .map(|(name, server)| match (&server.url, &server.command) {
-            (Some(url), _) => format!("{name}: {url}"),
-            (None, Some(command)) => format!("{name}: {command} {}", server.args.join(" ")),
-            _ => name.clone(),
-        })
-        .collect();
+    #[cfg(feature = "mcp")]
+    let mcp: Vec<String> = {
+        let mut servers: Vec<String> = components
+            .mcp
+            .iter()
+            .map(|(name, server)| match (&server.url, &server.command) {
+                (Some(url), _) => format!("{name}: {url}"),
+                (None, Some(command)) => format!("{name}: {command} {}", server.args.join(" ")),
+                _ => name.clone(),
+            })
+            .collect();
+        servers.sort();
+        servers
+    };
+    #[cfg(not(feature = "mcp"))]
+    let mcp = Vec::new();
     hooks.sort();
-    mcp.sort();
     let fingerprint = {
         use sha2::Digest;
         let mut hash = sha2::Sha256::new();
@@ -875,6 +881,7 @@ pub struct Components {
     pub command_paths: Vec<PathBuf>,
     pub agent_paths: Vec<PathBuf>,
     pub hooks: crate::hooks::HooksConfig,
+    #[cfg(feature = "mcp")]
     pub mcp: BTreeMap<String, crate::mcp::McpServerConfig>,
 }
 
@@ -944,6 +951,13 @@ impl Components {
                 }
             }
         }
+        #[cfg(feature = "mcp")]
+        out.read_mcp(dir, &manifest);
+        out
+    }
+
+    #[cfg(feature = "mcp")]
+    fn read_mcp(&mut self, dir: &Path, manifest: &Value) {
         let mut mcp_sources: Vec<Value> = Vec::new();
         if let Some(v) = read_json(&dir.join(".mcp.json")) {
             mcp_sources.push(v);
@@ -965,11 +979,10 @@ impl Components {
             };
             for (name, server) in servers {
                 if let Ok(parsed) = serde_json::from_value::<crate::mcp::McpServerConfig>(server) {
-                    out.mcp.insert(name, parsed);
+                    self.mcp.insert(name, parsed);
                 }
             }
         }
-        out
     }
 }
 
@@ -1155,6 +1168,7 @@ pub fn apply(config: &mut crate::config::Config, cwd: &Path) {
                 config.hooks.entry(event.clone()).or_default().push(m);
             }
         }
+        #[cfg(feature = "mcp")]
         for (name, server) in &plugin.components.mcp {
             let mut server = server.clone();
             server.command = server.command.map(|c| substitute(&c, &plugin.env));
@@ -1269,12 +1283,13 @@ mod tests {
         // File hooks and inline manifest hooks merge.
         assert!(parts.hooks.contains_key("SessionStart"));
         assert!(parts.hooks.contains_key("UserPromptSubmit"));
+        #[cfg(feature = "mcp")]
         assert!(parts.mcp.contains_key("tool"));
 
         let review = review(&dir, &Value::Null);
         assert!(review.runs_code());
         assert_eq!(review.hooks.len(), 3);
-        assert_eq!(review.mcp.len(), 1);
+        assert_eq!(review.mcp.len(), usize::from(cfg!(feature = "mcp")));
         // Changing a hook command changes the fingerprint.
         std::fs::write(
             dir.join("hooks/hooks.json"),

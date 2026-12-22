@@ -4,6 +4,7 @@
 use crate::agent::TurnConfig;
 use crate::config::Config;
 use crate::context::{self, Instruction, SystemPrompt};
+#[cfg(feature = "mcp")]
 use crate::mcp::McpHub;
 use crate::providers::{Effort, Registry};
 use crate::skills::{self, Skill};
@@ -25,6 +26,7 @@ pub struct Workspace {
     pub instructions: Vec<Instruction>,
     pub http: reqwest::Client,
     /// MCP servers; connect them with `mcp.connect_all()`.
+    #[cfg(feature = "mcp")]
     pub mcp: Arc<McpHub>,
     /// [`crate::learn::skills_generation`] when the skills were last found.
     pub skills_seen: u64,
@@ -51,6 +53,7 @@ impl Workspace {
         let commands = Arc::new(crate::commands::discover(&cwd));
         let instructions = context::instructions(&cwd, &config);
         let http = http_client()?;
+        #[cfg(feature = "mcp")]
         let mcp = McpHub::new(crate::mcp::configured(&cwd, &config), http.clone());
         Ok(Workspace {
             root: context::project_root(&cwd),
@@ -61,6 +64,7 @@ impl Workspace {
             commands,
             instructions,
             http,
+            #[cfg(feature = "mcp")]
             mcp,
             skills_seen,
         })
@@ -78,10 +82,13 @@ impl Workspace {
     /// Re-reads instruction files and skills (after the user edits them).
     pub fn reload_context(&mut self) {
         // A fresh hub: the old servers are stopped when it is dropped.
-        self.mcp = McpHub::new(
-            crate::mcp::configured(&self.cwd, &self.config),
-            self.http.clone(),
-        );
+        #[cfg(feature = "mcp")]
+        {
+            self.mcp = McpHub::new(
+                crate::mcp::configured(&self.cwd, &self.config),
+                self.http.clone(),
+            );
+        }
         self.skills = Arc::new(skills::discover(&self.cwd, &self.config));
         self.commands = Arc::new(crate::commands::discover(&self.cwd));
         self.instructions = context::instructions(&self.cwd, &self.config);
@@ -222,6 +229,7 @@ impl Workspace {
                         model.clone(),
                         self.http.clone(),
                     )),
+                    #[cfg(feature = "mcp")]
                     mcp: Some(self.mcp.clone()),
                 }),
             subagents: Some(std::sync::Arc::new(
@@ -347,6 +355,7 @@ impl Workspace {
         ToolContext {
             host_tools: None,
             cwd: self.cwd.clone(),
+            #[cfg(feature = "mcp")]
             mcp: self.mcp.clone(),
             sandbox: Some(crate::policy::Sandbox::resolve(&self.config.permissions)),
             live_mode: None,
@@ -359,6 +368,7 @@ impl Workspace {
                 self.instructions.iter().map(|i| i.path.clone()).collect(),
             )),
             checkpoint: Arc::new(checkpoint),
+            #[cfg(feature = "lsp")]
             lsp: self.config.lsp.unwrap_or(true),
             session_id: session.to_owned(),
             memory: self.config.memory.unwrap_or(true),
@@ -366,14 +376,17 @@ impl Workspace {
             format: Arc::new(crate::format::Settings::from_config(
                 self.config.formatter.as_ref(),
             )),
-            browser: Arc::new(crate::browser::Settings {
+            #[cfg(feature = "browser")]
+            browser: Arc::new(crate::tools::BrowserSettings {
                 path: self.config.browser_path.clone(),
                 attach: self.config.browser_attach.clone(),
             }),
+            #[cfg(feature = "lsp")]
             lsp_wait: std::time::Duration::from_millis(self.config.lsp_wait_ms.unwrap_or(3000)),
             web: Arc::new(crate::websearch::Settings::from_config(&self.config)),
             config: Arc::new(self.config.clone()),
             trim_output: self.config.trim_output.unwrap_or(true),
+            #[cfg(feature = "mcp")]
             mcp_on_demand: self.config.mcp_on_demand,
         }
     }

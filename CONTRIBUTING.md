@@ -11,7 +11,7 @@ problems** don't go in public issues: see the [security policy](SECURITY.md).
 
 ## Reporting bugs and asking for features
 
-[Open an issue](https://github.com/LiveLaughLizard/MAGE/issues/new). For a bug,
+[Open an issue](https://github.com/SummonMage/MAGE/issues/new). For a bug,
 include:
 
 - what you did, what you expected, and what happened instead;

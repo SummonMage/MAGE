@@ -3,7 +3,7 @@ name = "mage"
 version.workspace = true
 description = "A GPUI coding agent that behaves like a terminal agent CLI"
 license = "MIT"
-repository = "https://github.com/LiveLaughLizard/mage"
+repository = "https://github.com/SummonMage/MAGE"
 edition = "2024"
 rust-version = "1.88"
 publish = false
@@ -58,12 +58,27 @@ codegen-units = 1
 lto = "thin"
 strip = true
 
-# Which model services the binary can talk to. Excluded services are compiled out.
-#   cargo build                                        everything
+# Which model services and optional integrations are compiled in.
+#   cargo build                                        default desktop build
 #   cargo build --no-default-features --features cloud  no Chinese services
 #   cargo build --no-default-features                   air-gapped: local servers only
 [features]
-default = ["cloud", "china", "intl", "yolo", "languages", "web-ui", "kanban", "voice", "local-voice", "visualizer"]
+default = ["cloud", "china", "intl", "yolo", "languages", "web-ui", "kanban", "local-voice", "visualizer", "desktop-extras", "browser", "self-update"]
+# The standard integrations shared by the full, restricted and offline builds.
+# For custom builds, select the individual features instead of this bundle.
+desktop-extras = ["code-index", "desktop-tool", "documents", "execute", "lsp", "mcp", "media-generation", "model-preview", "schedule", "terminal"]
+browser = ["mage-core/browser"]
+code-index = ["mage-core/code-index"]
+desktop-tool = ["mage-core/desktop-tool"]
+documents = ["mage-core/documents"]
+execute = ["mage-core/execute"]
+lsp = ["mage-core/lsp"]
+mcp = ["mage-core/mcp"]
+media-generation = ["mage-core/media-generation"]
+model-preview = ["mage-core/model-preview"]
+schedule = ["mage-core/schedule"]
+self-update = ["mage-core/self-update"]
+terminal = ["mage-core/terminal"]
 assist = ["mage-core/assist", "dep:x11rb", "dep:xkeysym", "dep:zbus"]
 assist-audio = ["assist", "mage-core/assist-audio"]
 assist-ocr = ["assist", "mage-core/assist-ocr"]

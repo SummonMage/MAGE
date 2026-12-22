@@ -608,10 +608,11 @@ fn tripo_references(history: &[Message]) -> Vec<String> {
     }
 }
 
-fn load_tripo_tools(ctx: &ToolContext) {
+fn load_tripo_tools(_ctx: &ToolContext) {
+    #[cfg(feature = "mcp")]
     tools::load_mcp(
-        &ctx.session_id,
-        ctx.mcp
+        &_ctx.session_id,
+        _ctx.mcp
             .tools()
             .into_iter()
             .filter(|t| {
@@ -639,6 +640,7 @@ pub(crate) async fn turn_loop(
     let client = ctx.http.clone();
     let embedded = ctx.host_tools.is_some();
     // MCP tools this session used before are loaded again (when they come on demand).
+    #[cfg(feature = "mcp")]
     if !embedded {
         tools::load_mcp(
             &ctx.session_id,
@@ -653,6 +655,7 @@ pub(crate) async fn turn_loop(
     }
     let mut specs = turn_specs(config, ctx);
     let mut loaded = tools::compact::preloaded(config.learning.is_some());
+    #[cfg(feature = "mcp")]
     let mut mcp_loaded = if embedded {
         0
     } else {
@@ -725,7 +728,9 @@ pub(crate) async fn turn_loop(
         .skip(1)
         .find(|m| m.parts.iter().any(|p| matches!(p, Part::Text { .. })) && m.role == Role::User)
         .is_some_and(|m| m.text().contains(TRIPO_IMAGE));
-    let can_upload = !embedded && cfg!(feature = "cloud") && config.agent == tools::Agent::Build;
+    let can_upload = !embedded
+        && cfg!(all(feature = "cloud", feature = "mcp"))
+        && config.agent == tools::Agent::Build;
     let mut references = if can_upload {
         tripo_references(history)
     } else {
@@ -735,15 +740,17 @@ pub(crate) async fn turn_loop(
         added.push(TRIPO_REFERENCE.into());
         load_tripo_tools(ctx);
     }
-    let image_first =
-        references.is_empty() && can_upload && (tripo_concept(&prompt) || resume_image);
-    #[cfg(feature = "cloud")]
+    let image_first = cfg!(all(feature = "cloud", feature = "media-generation"))
+        && can_upload
+        && references.is_empty()
+        && (tripo_concept(&prompt) || resume_image);
+    #[cfg(all(feature = "cloud", feature = "media-generation"))]
     let mut picked_image: Option<String> = None;
-    #[cfg(not(feature = "cloud"))]
+    #[cfg(not(all(feature = "cloud", feature = "media-generation")))]
     let picked_image: Option<String> = None;
     if image_first {
         loaded.insert("generate_image".into());
-        #[cfg(feature = "cloud")]
+        #[cfg(all(feature = "cloud", feature = "media-generation"))]
         if config.approvals.is_some()
             && ctx.config.image_model.is_none()
             && !prompt
@@ -769,6 +776,7 @@ pub(crate) async fn turn_loop(
         load_tripo_tools(ctx);
     }
     // `@server:uri` resources and a `/server:prompt` the user typed.
+    #[cfg(feature = "mcp")]
     if !ctx.mcp.is_empty() {
         added.extend(ctx.mcp.expand_prompt(&prompt).await);
         if config.agent == tools::Agent::Build
@@ -777,7 +785,12 @@ pub(crate) async fn turn_loop(
                 .iter()
                 .any(|term| prompt.to_lowercase().contains(term))
         {
-            added.push("For 3D modeling use the requested Meshy or Tripo MCP server. Track the original task instead of resubmitting. For interactive 3D previews use download_model (Meshy, uncompressed GLB) or tripo_export_model (Tripo, GLB) followed by tripo_get_model_export. Respect credit and download limits. MAGE displays saved assets inline and decodes meshopt GLBs directly. Do not convert or copy them with shell commands.".into());
+            let instructions = if cfg!(feature = "model-preview") {
+                "For 3D modeling use the requested Meshy or Tripo MCP server. Track the original task instead of resubmitting. For interactive 3D previews use download_model (Meshy, uncompressed GLB) or tripo_export_model (Tripo, GLB) followed by tripo_get_model_export. Respect credit and download limits. MAGE displays saved assets inline and decodes meshopt GLBs directly. Do not convert or copy them with shell commands."
+            } else {
+                "For 3D modeling use the requested Meshy or Tripo MCP server. Track the original task instead of resubmitting. To save a GLB use download_model (Meshy, uncompressed GLB) or tripo_export_model (Tripo, GLB) followed by tripo_get_model_export. Respect credit and download limits. Do not convert or copy saved assets with shell commands."
+            };
+            added.push(instructions.into());
         }
     }
     // A custom or plugin `/command`.
@@ -869,11 +882,13 @@ pub(crate) async fn turn_loop(
             .unwrap_or((&config.endpoint, &config.model));
         let append = matches!(active_endpoint, Endpoint::OpenAi(endpoint) if endpoint.uses_responses(active_model));
         // Tools `mcp_search` loaded join from the next step.
+        #[cfg(feature = "mcp")]
         let loaded_now = if embedded {
             0
         } else {
             tools::mcp_loaded(&ctx.session_id).len()
         };
+        #[cfg(feature = "mcp")]
         if loaded_now != mcp_loaded {
             mcp_loaded = loaded_now;
             specs = turn_specs(config, ctx);
@@ -1735,6 +1750,7 @@ pub(crate) async fn turn_loop(
                     (_, "mixture") if config.mixture.is_some() => {
                         run_mixture(config, ctx, &p.input, events).await
                     }
+                    #[cfg(feature = "execute")]
                     (_, "execute") => run_script(config, ctx, &p.id, &p.input, events).await,
                     _ if p.repeats >= LOOP_REFUSE => tools::ToolOutput::error(
                         format!(
@@ -2681,6 +2697,7 @@ async fn permit_batch(
 
 /// The `execute` tool: runs the script, answering its tool calls like the model's own
 /// (repaired, checked against the permission rules, then run).
+#[cfg(feature = "execute")]
 async fn run_script(
     config: &TurnConfig,
     ctx: &ToolContext,

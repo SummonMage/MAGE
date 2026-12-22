@@ -133,7 +133,6 @@ impl ModelPreview {
 
 impl Render for ModelPreview {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let url = reqwest::Url::from_file_path(&self.path).ok();
         let picture = match &self.frame {
             Some(frame) => gpui::img(frame.clone()).size_full().into_any_element(),
             None => div()
@@ -208,18 +207,7 @@ impl Render for ModelPreview {
                             }))
                             .child("Reset"),
                     )
-                    .child(
-                        div()
-                            .id("open-model")
-                            .cursor_pointer()
-                            .text_color(theme::secondary())
-                            .on_click(move |_, _, cx| {
-                                if let Some(url) = &url {
-                                    cx.open_url(url.as_str())
-                                }
-                            })
-                            .child("Open GLB ↗"),
-                    ),
+                    .child(super::render::open_glb(&self.path, "open-model")),
             )
     }
 }

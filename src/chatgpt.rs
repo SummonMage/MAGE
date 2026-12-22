@@ -325,7 +325,7 @@ pub async fn sign_in(http: &reqwest::Client, open: impl FnOnce(&str)) -> anyhow:
     open(&authorize_url(&saved, &attempt));
     let address = tokio::time::timeout(
         std::time::Duration::from_secs(600),
-        crate::mcp::accept_callback(&listener, "/auth/callback", "ChatGPT"),
+        crate::oauth_callback::accept_callback(&listener, "/auth/callback", "ChatGPT"),
     )
     .await
     .map_err(|_| anyhow!("sign-in wasn't finished within 10 minutes"))??;

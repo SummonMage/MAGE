@@ -66,6 +66,7 @@ pub struct ToolContext {
     /// Tool names the session may use; empty means all for the agent.
     pub allow: Option<Vec<String>>,
     /// MCP servers whose tools are offered alongside the built-in ones.
+    #[cfg(feature = "mcp")]
     pub mcp: Arc<crate::mcp::McpHub>,
     /// Run shell commands in this sandbox (`None`: run them directly).
     pub sandbox: Option<crate::policy::Sandbox>,
@@ -85,12 +86,16 @@ pub struct ToolContext {
     /// Formatting files after changes.
     pub format: Arc<crate::format::Settings>,
     /// The browser the `browser` tool uses (unused in builds without it).
+    #[cfg(feature = "browser")]
     pub browser: Arc<BrowserSettings>,
     /// MCP tools through `mcp_search` (`None`: when there are many).
+    #[cfg(feature = "mcp")]
     pub mcp_on_demand: Option<bool>,
     /// Use language servers: diagnostics after edits, and the LSP tools.
+    #[cfg(feature = "lsp")]
     pub lsp: bool,
     /// How long to wait for a language server's diagnostics after an edit.
+    #[cfg(feature = "lsp")]
     pub lsp_wait: Duration,
     /// How `websearch` searches.
     pub web: Arc<crate::websearch::Settings>,
@@ -205,11 +210,17 @@ const READ_ONLY: &[&str] = &[
     "hg_diff",
     "hg_log",
     "hg_show",
+    #[cfg(feature = "code-index")]
     "symbols",
+    #[cfg(feature = "code-index")]
     "find_symbol",
+    #[cfg(feature = "code-index")]
     "read_symbol",
+    #[cfg(feature = "lsp")]
     "definition",
+    #[cfg(feature = "lsp")]
     "references",
+    #[cfg(feature = "lsp")]
     "hover",
     "read_mcp_resource",
     "mcp_search",
@@ -221,11 +232,33 @@ const READ_ONLY: &[&str] = &[
     "skill_manage",
     "search_sessions",
     "question",
+    #[cfg(feature = "execute")]
     "execute",
     "mixture",
 ];
 
 pub fn specs(agent: Agent, ctx: &ToolContext) -> Vec<ToolSpec> {
+    let read_description = if cfg!(feature = "documents") {
+        "Read a file. Returns numbered lines (cat -n format), starting at `offset` (1-based) for up to `limit` lines (default 2000). \
+         Reading a directory lists it. Images (png, jpg, gif, webp) are shown to you; PDFs read as text by page \
+         (`pages`, like \"3-5\"); notebooks (.ipynb) as cells with their outputs; Word, Excel and PowerPoint files \
+         (.docx, .xlsx, .pptx) as their text."
+    } else {
+        "Read a file. Returns numbered lines (cat -n format), starting at `offset` (1-based) for up to `limit` lines (default 2000). \
+         Reading a directory lists it. Images (png, jpg, gif, webp) are shown to you; notebooks (.ipynb) read as cells with their outputs."
+    };
+    let mut read_schema = json!({
+        "type": "object",
+        "properties": {
+            "path": {"type": "string", "description": "File path, absolute or relative to the working directory."},
+            "offset": {"type": "integer", "description": "First line to read, 1-based."},
+            "limit": {"type": "integer", "description": "Number of lines to read."}
+        },
+        "required": ["path"]
+    });
+    if cfg!(feature = "documents") {
+        read_schema["properties"]["pages"] = json!({"type": "string", "description": "PDFs: the pages to read, like \"3-5\" or \"7\"."});
+    }
     let mut all = vec![
         spec(
             "bash",
@@ -271,23 +304,7 @@ pub fn specs(agent: Agent, ctx: &ToolContext) -> Vec<ToolSpec> {
                 "required": ["shell_id"]
             }),
         ),
-        spec(
-            "read",
-            "Read a file. Returns numbered lines (cat -n format), starting at `offset` (1-based) for up to `limit` lines (default 2000). \
-             Reading a directory lists it. Images (png, jpg, gif, webp) are shown to you; PDFs read as text by page \
-             (`pages`, like \"3-5\"); notebooks (.ipynb) as cells with their outputs; Word, Excel and PowerPoint files \
-             (.docx, .xlsx, .pptx) as their text.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "path": {"type": "string", "description": "File path, absolute or relative to the working directory."},
-                    "offset": {"type": "integer", "description": "First line to read, 1-based."},
-                    "limit": {"type": "integer", "description": "Number of lines to read."},
-                    "pages": {"type": "string", "description": "PDFs: the pages to read, like \"3-5\" or \"7\"."}
-                },
-                "required": ["path"]
-            }),
-        ),
+        spec("read", read_description, read_schema),
         spec(
             "write",
             "Create or overwrite a file with the given content. Parent directories are created. Prefer `edit` for changes to existing files.",
@@ -403,27 +420,33 @@ pub fn specs(agent: Agent, ctx: &ToolContext) -> Vec<ToolSpec> {
     } else if ctx.cwd.ancestors().any(|d| d.join(".git").exists()) {
         all.extend(crate::git::specs());
     }
+    #[cfg(feature = "code-index")]
     all.extend(crate::code_index::specs());
     if ctx.memory {
         all.extend(crate::memory::specs());
     }
+    #[cfg(feature = "lsp")]
     if ctx.lsp && crate::lsp::available(&ctx.cwd) {
         all.extend(crate::lsp::specs());
     }
     all.push(question_spec());
+    #[cfg(feature = "execute")]
     all.push(crate::execute::spec());
+    #[cfg(feature = "schedule")]
     all.push(crate::schedule::spec());
     #[cfg(feature = "kanban")]
     all.push(crate::kanban::spec());
     if ctx.config.notes.enabled() {
         all.extend(crate::notes::specs());
     }
-    #[cfg(feature = "cloud")]
+    #[cfg(all(feature = "cloud", feature = "media-generation"))]
     all.push(crate::media::spec());
-    #[cfg(feature = "cloud")]
+    #[cfg(all(feature = "cloud", feature = "media-generation"))]
     all.push(crate::media::video_spec());
+    #[cfg(feature = "browser")]
     all.push(crate::browser::spec());
     // Only when the user turned it on.
+    #[cfg(feature = "desktop-tool")]
     all.extend(crate::desktop_control::spec(&ctx.config.desktop));
     // Offered to the models trained on it (see `agent::turn_specs`).
     all.push(crate::patch::spec());
@@ -456,7 +479,9 @@ pub fn specs(agent: Agent, ctx: &ToolContext) -> Vec<ToolSpec> {
     });
     all.retain(|tool| tool.name != "websearch" || ctx.web.mode != "off");
     // Reading an MCP server's resources is read-only, so every agent gets it.
+    #[cfg(feature = "mcp")]
     let resources = ctx.mcp.resources();
+    #[cfg(feature = "mcp")]
     if !resources.is_empty() {
         let mut listing = String::from(
             "Read a resource from an MCP server (a document, file, record…) by its server and URI. Available:\n",
@@ -484,6 +509,7 @@ pub fn specs(agent: Agent, ctx: &ToolContext) -> Vec<ToolSpec> {
         ));
     }
     // MCP tools can change things, so only Build gets them.
+    #[cfg(feature = "mcp")]
     if agent == Agent::Build {
         let tools = ctx.mcp.tools();
         let on_demand = mcp_on_demand(ctx, tools.len());
@@ -542,15 +568,18 @@ pub fn specs(agent: Agent, ctx: &ToolContext) -> Vec<ToolSpec> {
 }
 
 /// Whether MCP tools come through `mcp_search`.
+#[cfg(feature = "mcp")]
 fn mcp_on_demand(ctx: &ToolContext, count: usize) -> bool {
     ctx.mcp_on_demand.unwrap_or(count > 30)
 }
 
 /// MCP tools each session has loaded through `mcp_search` (or used before).
+#[cfg(feature = "mcp")]
 static MCP_LOADED: std::sync::LazyLock<
     Mutex<std::collections::HashMap<String, std::collections::HashSet<String>>>,
 > = std::sync::LazyLock::new(Default::default);
 
+#[cfg(feature = "mcp")]
 pub fn mcp_loaded(session: &str) -> std::collections::HashSet<String> {
     MCP_LOADED
         .lock()
@@ -560,6 +589,7 @@ pub fn mcp_loaded(session: &str) -> std::collections::HashSet<String> {
         .unwrap_or_default()
 }
 
+#[cfg(feature = "mcp")]
 pub fn load_mcp(session: &str, names: impl IntoIterator<Item = String>) {
     MCP_LOADED
         .lock()
@@ -570,6 +600,7 @@ pub fn load_mcp(session: &str, names: impl IntoIterator<Item = String>) {
 }
 
 /// The MCP tools that best match `query` (name and description words), best first.
+#[cfg(feature = "mcp")]
 fn search_mcp(tools: &[crate::mcp::McpTool], query: &str) -> Vec<crate::mcp::McpTool> {
     let query = query.to_lowercase();
     let words: Vec<&str> = query
@@ -719,7 +750,12 @@ fn changed_files(name: &str, input: &Value, cwd: &Path) -> Vec<PathBuf> {
 }
 
 /// Where the `browser` tool's browser comes from (`browser_path`, `browser_attach`).
-pub type BrowserSettings = crate::browser::Settings;
+#[cfg(feature = "browser")]
+#[derive(Clone, Debug, Default)]
+pub struct BrowserSettings {
+    pub path: Option<String>,
+    pub attach: Option<String>,
+}
 
 /// Whether the model edits with `apply_patch` (GPT-5, Codex) rather than `edit`.
 pub fn uses_patch(model: &str) -> bool {
@@ -781,8 +817,11 @@ pub fn title(name: &str, input: &Value) -> String {
             Some(id) => format!("Read session {id}"),
             None => format!("Search sessions \"{}\"", arg("query")),
         },
+        #[cfg(feature = "code-index")]
         "symbols" => format!("Symbols in {}", arg("path")),
+        #[cfg(feature = "code-index")]
         "find_symbol" => format!("Find symbol \"{}\"", arg("name")),
+        #[cfg(feature = "code-index")]
         "read_symbol" => format!("Read symbol {}", arg("name")),
         "git_status" => "git status".into(),
         "git_diff" => format!("git diff {}", arg("path")).trim_end().to_owned(),
@@ -813,6 +852,7 @@ pub fn title(name: &str, input: &Value) -> String {
                 other => format!("Browser: {other}"),
             }
         }
+        #[cfg(feature = "schedule")]
         "schedule" => format!("Schedule ({}): {}", arg("when"), arg("prompt")),
         "desktop" => match arg("action").as_str() {
             "click" | "move" => format!(
@@ -902,6 +942,8 @@ pub async fn run_with_images(
     agent: Agent,
     images: &[String],
 ) -> ToolOutput {
+    #[cfg(not(feature = "mcp"))]
+    let _ = images;
     if ctx.host_tools.is_some() {
         return ToolOutput::refused("Embedded tools require approval.".into(), name.into());
     }
@@ -969,13 +1011,15 @@ pub async fn run_with_images(
                             output.content.push_str(&format!("\n\n{note}"));
                         }
                     }
-                    if !ctx.lsp {
-                        return output;
-                    }
-                    let hub = crate::lsp::Hub::for_project(&ctx.cwd, ctx.sandbox.clone());
-                    for path in before.iter().map(|(p, _)| p).filter(|p| p.is_file()) {
-                        if let Some(report) = hub.diagnostics_after_edit(path, ctx.lsp_wait).await {
-                            output.content.push_str(&format!("\n\n{report}"));
+                    #[cfg(feature = "lsp")]
+                    if ctx.lsp {
+                        let hub = crate::lsp::Hub::for_project(&ctx.cwd, ctx.sandbox.clone());
+                        for path in before.iter().map(|(p, _)| p).filter(|p| p.is_file()) {
+                            if let Some(report) =
+                                hub.diagnostics_after_edit(path, ctx.lsp_wait).await
+                            {
+                                output.content.push_str(&format!("\n\n{report}"));
+                            }
                         }
                     }
                     Ok(output)
@@ -1000,7 +1044,9 @@ pub async fn run_with_images(
         "glob" => glob(input, ctx).await,
         "grep" => grep(input, ctx).await,
         "list" => list(input, ctx).await,
+        #[cfg(feature = "mcp")]
         "read_mcp_resource" => read_mcp_resource(input, ctx, &title).await,
+        #[cfg(feature = "mcp")]
         "mcp_search" => {
             let found = search_mcp(
                 &ctx.mcp.tools(),
@@ -1041,6 +1087,7 @@ pub async fn run_with_images(
         "websearch" => websearch(input, ctx).await,
         git if git.starts_with("git_") => crate::git::tool(git, input, ctx).await,
         hg if hg.starts_with("hg_") => crate::hg::tool(hg, input, ctx).await,
+        #[cfg(feature = "lsp")]
         "definition" | "references" | "hover" | "rename_symbol" => {
             if name == "rename_symbol" {
                 let tracker = ctx.checkpoint.clone();
@@ -1110,6 +1157,7 @@ pub async fn run_with_images(
                 .map_err(anyhow::Error::from)
                 .and_then(|r| r)
         }
+        #[cfg(feature = "code-index")]
         "symbols" | "find_symbol" | "read_symbol" => {
             let (name, input, cwd) = (name.to_owned(), input.clone(), ctx.cwd.clone());
             tokio::task::spawn_blocking(move || crate::code_index::tool(&name, &input, &cwd))
@@ -1167,7 +1215,7 @@ pub async fn run_with_images(
                 },
             )
         }),
-        #[cfg(feature = "cloud")]
+        #[cfg(all(feature = "cloud", feature = "media-generation"))]
         "generate_video" => {
             async {
                 let prompt = str_arg(input, "prompt").unwrap_or_default();
@@ -1218,7 +1266,7 @@ pub async fn run_with_images(
             }
             .await
         }
-        #[cfg(feature = "cloud")]
+        #[cfg(all(feature = "cloud", feature = "media-generation"))]
         "generate_image" => {
             async {
                 let prompt = str_arg(input, "prompt").unwrap_or_default();
@@ -1268,6 +1316,7 @@ pub async fn run_with_images(
             }
             .await
         }
+        #[cfg(feature = "schedule")]
         "schedule" => {
             let when = str_arg(input, "when").unwrap_or_default().to_owned();
             let prompt = str_arg(input, "prompt").unwrap_or_default().to_owned();
@@ -1295,6 +1344,7 @@ pub async fn run_with_images(
                 )
             })
         }
+        #[cfg(feature = "desktop-tool")]
         "desktop" => {
             let owner = ctx.session_id.clone();
             let (settings, input) = (ctx.config.desktop.clone(), input.clone());
@@ -1316,6 +1366,7 @@ pub async fn run_with_images(
                 output
             })
         }
+        #[cfg(feature = "browser")]
         "browser" => crate::browser::run(input, &ctx.browser)
             .await
             .map(|(text, images)| {
@@ -1330,12 +1381,17 @@ pub async fn run_with_images(
                 output
             }),
         "skill" => skill(input, ctx).await,
+        #[cfg(feature = "mcp")]
         mcp if mcp.starts_with("mcp__") => {
             // MCP servers can change files too.
             let tracker = ctx.checkpoint.clone();
             let _ = tokio::task::spawn_blocking(move || tracker.before_change()).await;
             run_mcp(mcp, input, ctx, &title, images).await
         }
+        #[cfg(not(feature = "execute"))]
+        "execute" => Err(anyhow::anyhow!(
+            "This build does not include the execute tool."
+        )),
         other => Err(anyhow::anyhow!("unknown tool '{other}'")),
     };
     result.unwrap_or_else(|error| ToolOutput::error(format!("Error: {error:#}"), title))
@@ -1762,8 +1818,13 @@ async fn read(input: &Value, ctx: &ToolContext) -> anyhow::Result<ToolOutput> {
             !path.to_string_lossy().contains(['\n', '\r']),
             "Invalid model path."
         );
+        let description = if cfg!(all(feature = "desktop", feature = "model-preview")) {
+            "binary glTF model. Opened in the transcript viewer."
+        } else {
+            "binary glTF model."
+        };
         return Ok(ToolOutput::ok(
-            format!("{shown}: binary glTF model. Opened in the transcript viewer."),
+            format!("{shown}: {description}"),
             ToolMeta {
                 kind: DisplayKind::Media,
                 title: format!("Model · {shown}"),
@@ -2335,6 +2396,7 @@ fn nested_instructions(file: &Path, ctx: &ToolContext) -> String {
     out
 }
 
+#[cfg(feature = "mcp")]
 async fn read_mcp_resource(
     input: &Value,
     ctx: &ToolContext,
@@ -2356,6 +2418,7 @@ async fn read_mcp_resource(
     ))
 }
 
+#[cfg(feature = "mcp")]
 async fn run_mcp(
     name: &str,
     input: &Value,
@@ -2709,6 +2772,7 @@ pub(crate) mod tests {
         );
     }
 
+    #[cfg(feature = "mcp")]
     #[test]
     fn mcp_search_finds_tools_by_what_they_do() {
         let tool = |server: &str, name: &str, description: &str| crate::mcp::McpTool {
@@ -2769,17 +2833,22 @@ pub(crate) mod tests {
             allow: None,
             loaded: Default::default(),
             checkpoint: Default::default(),
+            #[cfg(feature = "lsp")]
             lsp: false,
             session_id: String::new(),
             memory: false,
             review: false,
             format: Default::default(),
+            #[cfg(feature = "browser")]
             browser: Default::default(),
+            #[cfg(feature = "mcp")]
             mcp_on_demand: None,
+            #[cfg(feature = "lsp")]
             lsp_wait: Duration::from_secs(3),
             web: Default::default(),
             config: Default::default(),
             trim_output: true,
+            #[cfg(feature = "mcp")]
             mcp: crate::mcp::McpHub::new(Default::default(), reqwest::Client::new()),
             sandbox: None,
             live_mode: None,
@@ -2794,6 +2863,119 @@ pub(crate) mod tests {
         assert!(text.contains("Hello & welcome"), "{text}");
         assert!(text.contains("Bye"));
         assert!(!text.contains("var a") && !text.contains("p{}") && !text.contains('<'));
+    }
+
+    #[test]
+    fn browser_catalog_follows_feature() {
+        let context = ctx(Path::new("."));
+        let tools = specs(Agent::Build, &context);
+        assert_eq!(
+            tools.iter().any(|spec| spec.name == "browser"),
+            cfg!(feature = "browser")
+        );
+    }
+
+    #[cfg(not(feature = "browser"))]
+    #[tokio::test]
+    async fn browser_dispatch_follows_feature() {
+        let context = ctx(Path::new("."));
+        let out = run("browser", &json!({}), &context, Agent::Build).await;
+        assert!(out.is_error);
+        assert!(out.content.contains("Tool 'browser' is not available"));
+    }
+
+    #[test]
+    fn symbol_catalog_follows_code_index_feature() {
+        let context = ctx(Path::new("."));
+        let tools = specs(Agent::Build, &context);
+        for name in ["symbols", "find_symbol", "read_symbol"] {
+            assert_eq!(
+                tools.iter().any(|spec| spec.name == name),
+                cfg!(feature = "code-index"),
+                "{name}"
+            );
+        }
+        assert!(tools.iter().any(|spec| spec.name == "grep"));
+    }
+
+    #[tokio::test]
+    async fn lsp_dispatch_follows_feature() {
+        let context = ctx(Path::new("."));
+        #[cfg(feature = "lsp")]
+        let context = ToolContext {
+            lsp: true,
+            ..context
+        };
+        #[cfg(feature = "lsp")]
+        let available = crate::lsp::available(&context.cwd);
+        #[cfg(not(feature = "lsp"))]
+        let available = false;
+        for name in ["definition", "references", "hover", "rename_symbol"] {
+            assert_eq!(
+                specs(Agent::Build, &context).iter().any(|s| s.name == name),
+                available
+            );
+            let out = run(name, &json!({}), &context, Agent::Build).await;
+            assert!(out.is_error);
+            if available {
+                assert!(out.content.contains("missing path"), "{}", out.content);
+            } else {
+                assert!(
+                    out.content
+                        .contains(&format!("Tool '{name}' is not available"))
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn execute_tool_follows_feature() {
+        let context = ctx(Path::new("."));
+        assert_eq!(
+            specs(Agent::Build, &context)
+                .iter()
+                .any(|spec| spec.name == "execute"),
+            cfg!(feature = "execute")
+        );
+        #[cfg(not(feature = "execute"))]
+        {
+            let out = run("execute", &json!({}), &context, Agent::Build).await;
+            assert!(out.content.contains("Tool 'execute' is not available"));
+        }
+    }
+
+    #[test]
+    fn read_catalog_follows_documents_feature() {
+        let tools = specs(Agent::Build, &ctx(Path::new(".")));
+        let read = tools.iter().find(|spec| spec.name == "read").unwrap();
+        assert!(read.description.contains("Images"));
+        assert!(read.description.contains("notebooks"));
+        assert_eq!(
+            read.description.contains("PDFs"),
+            cfg!(feature = "documents")
+        );
+        assert_eq!(
+            read.schema["properties"].get("pages").is_some(),
+            cfg!(feature = "documents")
+        );
+    }
+
+    #[tokio::test]
+    async fn read_glb_exposes_the_local_asset() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/data")
+            .canonicalize()
+            .unwrap();
+        let out = read(&json!({"path": "gem.glb"}), &ctx(&dir)).await.unwrap();
+        assert_eq!(out.meta.kind, DisplayKind::Media);
+        assert_eq!(
+            out.meta.detail.as_deref().map(Path::new),
+            Some(dir.join("gem.glb").as_path())
+        );
+        assert_eq!(
+            out.content.contains("Opened in the transcript viewer."),
+            cfg!(all(feature = "desktop", feature = "model-preview"))
+        );
     }
 
     #[tokio::test]

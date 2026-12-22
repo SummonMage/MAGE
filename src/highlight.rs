@@ -1,14 +1,17 @@
 //! Syntax highlighting for code blocks, from each tree-sitter grammar's own
 //! `highlights.scm` (the same grammars as the code index, one Cargo feature each).
 
+#[cfg(feature = "tree-sitter")]
 use std::collections::HashMap;
 use std::ops::Range;
+#[cfg(feature = "tree-sitter")]
 use std::sync::OnceLock;
 
-#[allow(unused_imports)]
+#[cfg(feature = "tree-sitter")]
 use tree_sitter::{Language, Parser, Query, QueryCursor, StreamingIterator};
 
 /// What a span of code is, reduced from the grammars' many capture names.
+#[cfg_attr(not(feature = "tree-sitter"), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     Keyword,
@@ -19,6 +22,7 @@ pub enum Kind {
     Constant,
 }
 
+#[cfg(feature = "tree-sitter")]
 fn kind(capture: &str) -> Option<Kind> {
     Some(match capture.split('.').next()? {
         "keyword" | "conditional" | "repeat" | "include" | "storageclass" | "exception" => {
@@ -33,6 +37,7 @@ fn kind(capture: &str) -> Option<Kind> {
     })
 }
 
+#[cfg(feature = "tree-sitter")]
 struct Highlighter {
     language: Language,
     query: Query,
@@ -40,6 +45,7 @@ struct Highlighter {
 }
 
 /// The grammar for a fence's info string (` ```rust `, ` ```py `, ...).
+#[cfg(feature = "tree-sitter")]
 fn grammar_key(info: &str) -> Option<&'static str> {
     let lang = info
         .split([' ', ',', '{'])
@@ -69,6 +75,7 @@ fn grammar_key(info: &str) -> Option<&'static str> {
     }
 }
 
+#[cfg(feature = "tree-sitter")]
 fn load() -> HashMap<&'static str, Highlighter> {
     #[allow(unused_mut)]
     let mut list: Vec<(&'static str, Language, String)> = Vec::new();
@@ -167,6 +174,7 @@ fn load() -> HashMap<&'static str, Highlighter> {
 
 /// Highlighted spans of `code`, in order and not overlapping. Empty for an unknown
 /// language.
+#[cfg(feature = "tree-sitter")]
 pub fn highlight(info: &str, code: &str) -> Vec<(Range<usize>, Kind)> {
     static HIGHLIGHTERS: OnceLock<HashMap<&'static str, Highlighter>> = OnceLock::new();
     let Some(h) = grammar_key(info).and_then(|key| HIGHLIGHTERS.get_or_init(load).get(key)) else {
@@ -213,6 +221,11 @@ pub fn highlight(info: &str, code: &str) -> Vec<(Range<usize>, Kind)> {
     // Spans must sit on character boundaries for the text renderer.
     spans.retain(|(r, _)| code.is_char_boundary(r.start) && code.is_char_boundary(r.end));
     spans
+}
+
+#[cfg(not(feature = "tree-sitter"))]
+pub fn highlight(_info: &str, _code: &str) -> Vec<(Range<usize>, Kind)> {
+    Vec::new()
 }
 
 #[cfg(all(test, feature = "lang-rust"))]
@@ -267,4 +280,10 @@ mod tests {
             assert!(!highlight(fence, code).is_empty(), "{fence}");
         }
     }
+}
+
+#[cfg(all(test, not(feature = "tree-sitter")))]
+#[test]
+fn no_parser_leaves_code_unhighlighted() {
+    assert!(highlight("rust", "fn main() {}").is_empty());
 }

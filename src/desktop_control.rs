@@ -19,22 +19,13 @@
 //! Screenshots go to the model scaled to fit 1280×800; positions it gives are in that
 //! picture's pixels and are scaled back to the screen's.
 
+use crate::config::DesktopSettings as Settings;
 use base64::Engine as _;
-use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::process::Stdio;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
-
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default)]
-pub struct Settings {
-    pub enabled: bool,
-    pub backend: Option<String>,
-    pub ui_language: Option<String>,
-    pub language: Option<String>,
-}
 
 /// The largest picture the model is sent.
 const FIT: (u32, u32) = (1280, 800);

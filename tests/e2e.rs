@@ -1340,6 +1340,7 @@ fn a_goal_runs_until_the_judge_says_done_or_the_cap() {
     }));
 }
 
+#[cfg(feature = "execute")]
 #[test]
 fn scripts_call_tools_through_the_permission_rules() {
     let env = Env::new("execute");
@@ -1365,6 +1366,30 @@ fn scripts_call_tools_through_the_permission_rules() {
     assert!(output.contains("=> {\"files\":2"), "{output}");
     assert!(output.contains("Tool calls: glob ×1, read ×2."), "{output}");
     assert!(env.project.join("a.txt").exists(), "the denied command ran");
+}
+
+#[cfg(not(feature = "execute"))]
+#[test]
+fn scripts_are_unavailable_without_the_execute_feature() {
+    let env = Env::new("no-execute");
+    let events = env.run(
+        &steps(json!([["execute", {"code": "return 'unexpected';"}]])),
+        &[],
+    );
+    let result = events.iter().find(|e| e["type"] == "tool_result").unwrap();
+    assert_eq!(result["is_error"], true);
+    let request: Value = serde_json::from_str(&env.requests()[0]).unwrap();
+    let names: Vec<_> = request["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|tool| tool["function"]["name"].as_str())
+        .collect();
+    assert!(names.contains(&"bash"));
+    assert!(!names.contains(&"execute"));
+    assert!(events.iter().any(|call| call["type"] == "tool_call"
+        && call["id"] == result["id"]
+        && call["name"] == "execute"));
 }
 
 #[test]
@@ -1414,6 +1439,38 @@ fn a_rate_limited_key_hands_the_request_to_the_next() {
 }
 
 #[test]
+fn scheduling_is_advertised_only_when_enabled() {
+    let env = Env::new("schedule-feature");
+    let help = env.binary().arg("--help").output().unwrap();
+    assert!(help.status.success());
+    let help = String::from_utf8_lossy(&help.stdout);
+    assert_eq!(
+        help.contains("Scheduled prompts (run while mage is open)"),
+        cfg!(feature = "schedule"),
+        "{help}"
+    );
+
+    env.run(&steps(json!([["list", {}]])), &[]);
+    let request: Value = serde_json::from_str(&env.requests()[0]).unwrap();
+    let functions: Vec<_> = request["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| &tool["function"])
+        .collect();
+    assert!(functions.iter().any(|f| f["name"] == "list"));
+    let offered = functions.iter().any(|f| {
+        f["name"] == "schedule"
+            || (f["name"] == "load_tools"
+                && f["parameters"]["properties"]["names"]["items"]["enum"]
+                    .as_array()
+                    .is_some_and(|names| names.iter().any(|name| name == "schedule")))
+    });
+    assert_eq!(offered, cfg!(feature = "schedule"));
+}
+
+#[cfg(feature = "schedule")]
+#[test]
 fn jobs_are_scheduled_listed_run_and_removed() {
     let env = Env::new("schedule");
     let mage = |args: &[&str]| {
@@ -1461,6 +1518,7 @@ fn jobs_are_scheduled_listed_run_and_removed() {
 }
 
 /// One HTTP/1.1 request to the web UI; returns the status line, headers and body.
+#[cfg(feature = "web-ui")]
 fn http(
     port: u16,
     method: &str,
@@ -1498,7 +1556,11 @@ fn http(
 #[test]
 fn the_web_ui_runs_turns_and_relays_approvals() {
     let env = Env::new("web");
-    std::fs::write(env.root.join("config/config.toml"), "auto_title = false\n").unwrap();
+    std::fs::write(
+        env.root.join("config/config.toml"),
+        "auto_title = false\n[permissions]\nask = [\"write\"]\n",
+    )
+    .unwrap();
     let port = 17_000 + (std::process::id() % 2000) as u16;
     let mut serve = env.command("", &[]);
     // `command` builds `mage run`; serve is its own subcommand with the same environment.
@@ -1551,14 +1613,13 @@ fn the_web_ui_runs_turns_and_relays_approvals() {
     let cookie = format!("mage_token={token}");
 
     // A turn that needs approval: the request comes through, the answer goes back.
-    let steps =
-        r#"steps: [[\"schedule\", {\"when\": \"in 2h\", \"prompt\": \"check the build\"}]]"#;
+    let steps = steps(json!([["write", {"path": "approved.txt", "content": "approved"}]]));
     let (_, body) = http(
         port,
         "POST",
         "/api/turns",
         Some(&cookie),
-        Some(&format!(r#"{{"prompt": "{steps}"}}"#)),
+        Some(&json!({"prompt": steps}).to_string()),
     );
     let turn = serde_json::from_str::<Value>(&body).unwrap()["turn"]
         .as_str()
@@ -1618,7 +1679,7 @@ fn the_web_ui_runs_turns_and_relays_approvals() {
     };
     assert!(answered, "{events}");
     assert!(
-        events.contains(r#""type":"session""#) && events.contains("Scheduled j1"),
+        events.contains(r#""type":"session""#) && events.contains("Created approved.txt"),
         "{events}"
     );
     let session = events
@@ -1637,9 +1698,14 @@ fn the_web_ui_runs_turns_and_relays_approvals() {
         Some(&cookie),
         None,
     );
-    assert!(saved.contains("Scheduled j1"), "{saved}");
+    assert!(saved.contains("Created approved.txt"), "{saved}");
+    assert_eq!(
+        std::fs::read_to_string(env.project.join("approved.txt")).unwrap(),
+        "approved"
+    );
 }
 
+#[cfg(all(feature = "cloud", feature = "media-generation"))]
 #[test]
 fn generated_images_are_saved_shown_and_sent_to_the_model() {
     let env = Env::new("images");
@@ -1675,6 +1741,7 @@ fn generated_images_are_saved_shown_and_sent_to_the_model() {
     );
 }
 
+#[cfg(all(feature = "cloud", feature = "media-generation"))]
 #[test]
 fn generated_videos_are_saved_and_their_first_frame_goes_to_the_model() {
     let env = Env::new("videos");
@@ -2187,7 +2254,7 @@ fn an_outside_memory_service_gets_memories_and_adds_to_the_reminder() {
     assert!(seen.iter().any(|p| p == "/v3/memories/add/"), "{seen:?}");
 }
 
-#[cfg(feature = "lang-rust")]
+#[cfg(all(feature = "code-index", feature = "lang-rust"))]
 #[test]
 fn local_symbol_lookups_need_neither_a_full_index_nor_an_undo_store() {
     let env = Env::new("local-symbols");
@@ -2213,6 +2280,29 @@ fn local_symbol_lookups_need_neither_a_full_index_nor_an_undo_store() {
         })
         .unwrap();
     assert_eq!(files, "one.rs");
+}
+
+#[cfg(not(feature = "code-index"))]
+#[test]
+fn grep_works_without_the_symbol_index() {
+    let env = Env::new("no-code-index");
+    std::fs::write(env.project.join("one.rs"), "fn unique_name() {}").unwrap();
+    let events = env.run(&steps(json!([["grep", {"pattern":"unique_name"}]])), &[]);
+    assert!(
+        events.iter().any(|e| e["type"] == "tool_result"
+            && e["is_error"] == false
+            && e["output"]
+                .as_str()
+                .is_some_and(|output| output.contains("fn unique_name() {}"))),
+        "{events:#?}"
+    );
+    let request: Value = serde_json::from_str(&env.requests()[0]).unwrap();
+    let tools = request["tools"].as_array().unwrap();
+    let contains = |name| tools.iter().any(|tool| tool["function"]["name"] == name);
+    assert!(contains("grep"));
+    for name in ["symbols", "find_symbol", "read_symbol"] {
+        assert!(!contains(name), "{name}");
+    }
 }
 
 #[test]
@@ -2524,7 +2614,11 @@ fn chatgpt_input_efficiency() {
         json!([["load_tools",{"names":["browser","skill_manage"]}]]),
     ));
     assert_eq!(loaded.len(), 2);
-    assert!(offers(&loaded[1].body, "browser") && !offers(&loaded[1].body, "schedule"));
+    assert_eq!(
+        offers(&loaded[1].body, "browser"),
+        cfg!(feature = "browser")
+    );
+    assert!(!offers(&loaded[1].body, "schedule"));
 
     std::fs::write(env.project.join("short.txt"), "example text\n".repeat(100)).unwrap();
     std::fs::write(env.project.join("long.txt"), "long output\n".repeat(1400)).unwrap();
@@ -3066,6 +3160,7 @@ fn the_user_profile_is_kept_and_reaches_new_sessions_once() {
     );
 }
 
+#[cfg(feature = "mcp")]
 #[test]
 fn mcp_media_is_saved_outside_the_model_prompt() {
     let env = Env::new("mcp-media");
@@ -3093,7 +3188,7 @@ fn mcp_media_is_saved_outside_the_model_prompt() {
     assert!(results(&read)[0].1.contains("binary glTF model"));
 }
 
-#[cfg(feature = "cloud")]
+#[cfg(all(feature = "cloud", feature = "media-generation", feature = "mcp"))]
 #[test]
 fn tripo_concept_cannot_fall_back_to_text_to_model() {
     let env = Env::new("tripo-concept");
@@ -3121,7 +3216,7 @@ fn tripo_concept_cannot_fall_back_to_text_to_model() {
     );
 }
 
-#[cfg(feature = "cloud")]
+#[cfg(all(feature = "cloud", feature = "media-generation", feature = "mcp"))]
 #[test]
 fn tripo_uses_selected_local_image_service_without_a_key() {
     let env = Env::new("tripo-local");
@@ -3139,7 +3234,7 @@ fn tripo_uses_selected_local_image_service_without_a_key() {
     );
 }
 
-#[cfg(feature = "cloud")]
+#[cfg(all(feature = "cloud", feature = "media-generation", feature = "mcp"))]
 #[test]
 fn tripo_concept_service_can_change_for_one_call() {
     let env = Env::new("concept-provider");
@@ -3164,7 +3259,7 @@ fn tripo_concept_service_can_change_for_one_call() {
     );
 }
 
-#[cfg(feature = "cloud")]
+#[cfg(all(feature = "cloud", feature = "media-generation", feature = "mcp"))]
 #[test]
 fn tripo_image_task_resumes_without_another_submission() {
     use base64::Engine;

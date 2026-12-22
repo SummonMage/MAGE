@@ -20,22 +20,22 @@
         no-china = mage pkgs {
           flavor = "no-china";
           noDefaultFeatures = true;
-          features = [ "cloud" "intl" "yolo" "languages" "kanban" "local-voice" "visualizer" ];
+          features = [ "cloud" "intl" "yolo" "languages" "kanban" "local-voice" "visualizer" "desktop-extras" "browser" "self-update" ];
         };
         us = mage pkgs {
           flavor = "us";
           noDefaultFeatures = true;
-          features = [ "cloud" "yolo" "languages" "kanban" "local-voice" "visualizer" ];
+          features = [ "cloud" "yolo" "languages" "kanban" "local-voice" "visualizer" "desktop-extras" "browser" "self-update" ];
         };
         airgap = mage pkgs {
           flavor = "airgap";
           noDefaultFeatures = true;
-          features = [ "yolo" "languages" "kanban" "local-voice" "visualizer" ];
+          features = [ "yolo" "languages" "kanban" "local-voice" "visualizer" "desktop-extras" ];
         };
         strict = mage pkgs {
           flavor = "strict";
           noDefaultFeatures = true;
-          features = [ "cloud" "china" "intl" "force-sandbox" "languages" "kanban" "local-voice" "visualizer" ];
+          features = [ "cloud" "china" "intl" "force-sandbox" "languages" "kanban" "local-voice" "visualizer" "desktop-extras" "browser" "self-update" ];
         };
       });
 

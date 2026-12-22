@@ -83,7 +83,9 @@ check:
     cargo clippy --all-targets --no-default-features --features cloud -- -D warnings
     cargo clippy --all-targets --no-default-features -- -D warnings
     cargo clippy --all-targets --no-default-features --features kanban -- -D warnings
-    cargo clippy --all-targets --no-default-features --features voice,visualizer -- -D warnings
+    cargo clippy --all-targets --no-default-features --features voice -- -D warnings
+    cargo clippy --all-targets --no-default-features --features visualizer -- -D warnings
+    cargo clippy --all-targets --no-default-features --features cloud,china,intl,yolo,languages,web-ui,kanban,desktop-extras,browser,self-update -- -D warnings
     cargo clippy --all-targets --no-default-features --features cloud,china -- -D warnings
     cargo clippy --all-targets --no-default-features --features cloud,intl -- -D warnings
     cargo clippy --all-targets --features force-sandbox -- -D warnings
@@ -111,21 +113,21 @@ build:
 
 # Build without the Chinese model clouds (Qwen, Kimi, Z.ai, MiniMax, DeepSeek)
 build-no-china:
-    cargo build --release --no-default-features --features cloud,intl,yolo,languages,kanban,local-voice,visualizer --target-dir target/no-china
+    cargo build --release --no-default-features --features cloud,intl,yolo,languages,kanban,local-voice,visualizer,desktop-extras,browser,self-update --target-dir target/no-china
     @echo "Binary: target/no-china/release/mage"
 
 # Build for air-gapped networks: local and self-hosted servers only, no cloud code
 # US services only: no Chinese clouds, nothing based outside the USA.
 build-us:
-    cargo build --release --no-default-features --features cloud,yolo,languages,kanban,local-voice,visualizer --target-dir target/us
+    cargo build --release --no-default-features --features cloud,yolo,languages,kanban,local-voice,visualizer,desktop-extras,browser,self-update --target-dir target/us
 
 build-airgap:
-    cargo build --release --no-default-features --features yolo,languages,kanban,local-voice,visualizer --target-dir target/airgap
+    cargo build --release --no-default-features --features yolo,languages,kanban,local-voice,visualizer,desktop-extras --target-dir target/airgap
     @echo "Binary: target/airgap/release/mage"
 
 # Build for companies that keep a human in the loop: no YOLO mode, sandbox always on
 build-strict:
-    cargo build --release --no-default-features --features cloud,china,intl,force-sandbox,languages,kanban,local-voice,visualizer --target-dir target/strict
+    cargo build --release --no-default-features --features cloud,china,intl,force-sandbox,languages,kanban,local-voice,visualizer,desktop-extras,browser,self-update --target-dir target/strict
     @echo "Binary: target/strict/release/mage"
 
 # Write THIRD-PARTY-NOTICES: every dependency's license (needs cargo-about)
@@ -218,7 +220,7 @@ appimage flavor="default":
     mkdir -p dist
     # Update information (and a .zsync next to the image), so AppImageUpdate and
     # AppImageLauncher can update it from GitHub Releases.
-    update="gh-releases-zsync|LiveLaughLizard|mage|latest|mage-*-{{flavor}}-$arch.AppImage.zsync"
+    update="gh-releases-zsync|SummonMage|MAGE|latest|mage-*-{{flavor}}-$arch.AppImage.zsync"
     APPIMAGE_EXTRACT_AND_RUN=1 ARCH=$arch LDAI_OUTPUT="dist/mage-{{version}}-{{flavor}}-$arch.AppImage" \
         LDAI_UPDATE_INFORMATION="$update" UPDATE_INFORMATION="$update" \
         "$tool" --appdir "$appdir" --executable "$bin" \

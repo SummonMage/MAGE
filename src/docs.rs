@@ -4,6 +4,7 @@
 
 use base64::Engine as _;
 use serde_json::Value;
+#[cfg(feature = "documents")]
 use std::io::Read as _;
 use std::path::Path;
 
@@ -49,13 +50,25 @@ fn extension(path: &Path) -> String {
 
 /// Reads `bytes` (the file at `path`). `pages` picks a range of a PDF, like "3-5".
 pub fn read(path: &Path, bytes: &[u8], pages: Option<&str>) -> anyhow::Result<Document> {
+    #[cfg(not(feature = "documents"))]
+    let _ = pages;
     match extension(path).as_str() {
         "png" | "jpg" | "jpeg" | "gif" | "webp" => image(bytes),
-        "pdf" => pdf(bytes, pages),
         "ipynb" => notebook(bytes),
+        #[cfg(feature = "documents")]
+        "pdf" => pdf(bytes, pages),
+        #[cfg(feature = "documents")]
         "docx" => docx(bytes),
+        #[cfg(feature = "documents")]
         "xlsx" | "xlsm" | "xls" | "ods" => spreadsheet(path),
+        #[cfg(feature = "documents")]
         "pptx" => pptx(bytes),
+        #[cfg(not(feature = "documents"))]
+        "pdf" | "docx" | "xlsx" | "xlsm" | "xls" | "ods" | "pptx" => {
+            anyhow::bail!(
+                "This build cannot read PDF or Office files without the documents feature."
+            )
+        }
         other => anyhow::bail!("can't read .{other} files"),
     }
 }
@@ -99,6 +112,7 @@ pub fn image(bytes: &[u8]) -> anyhow::Result<Document> {
 }
 
 /// "3-5", "7" or "2-" as a 1-based inclusive range within `count`.
+#[cfg(feature = "documents")]
 fn page_range(pages: Option<&str>, count: u32) -> anyhow::Result<(u32, u32)> {
     let Some(pages) = pages.map(str::trim).filter(|p| !p.is_empty()) else {
         return Ok((1, count));
@@ -123,6 +137,7 @@ fn page_range(pages: Option<&str>, count: u32) -> anyhow::Result<(u32, u32)> {
     Ok((first, last.min(count)))
 }
 
+#[cfg(feature = "documents")]
 fn pdf(bytes: &[u8], pages: Option<&str>) -> anyhow::Result<Document> {
     let document = lopdf::Document::load_mem(bytes)?;
     let numbers: Vec<u32> = document.get_pages().keys().copied().collect();
@@ -207,6 +222,7 @@ fn notebook(bytes: &[u8]) -> anyhow::Result<Document> {
     Ok(Document { text, images })
 }
 
+#[cfg(feature = "documents")]
 fn zip_entry(bytes: &[u8], name: &str) -> anyhow::Result<String> {
     let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes))?;
     let mut file = archive.by_name(name)?;
@@ -216,6 +232,7 @@ fn zip_entry(bytes: &[u8], name: &str) -> anyhow::Result<String> {
 }
 
 /// The text of the elements named `text_tag`, a line per `para_tag`.
+#[cfg(feature = "documents")]
 fn xml_text(xml: &str, para_tag: &str, text_tag: &str) -> anyhow::Result<String> {
     let document = roxmltree::Document::parse(xml)?;
     let mut out = String::new();
@@ -236,6 +253,7 @@ fn xml_text(xml: &str, para_tag: &str, text_tag: &str) -> anyhow::Result<String>
     Ok(out)
 }
 
+#[cfg(feature = "documents")]
 fn docx(bytes: &[u8]) -> anyhow::Result<Document> {
     let xml = zip_entry(bytes, "word/document.xml")?;
     let mut text = xml_text(&xml, "p", "t")?;
@@ -248,6 +266,7 @@ fn docx(bytes: &[u8]) -> anyhow::Result<Document> {
     })
 }
 
+#[cfg(feature = "documents")]
 fn pptx(bytes: &[u8]) -> anyhow::Result<Document> {
     let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes))?;
     let mut slides: Vec<(u32, String)> = Vec::new();
@@ -276,6 +295,7 @@ fn pptx(bytes: &[u8]) -> anyhow::Result<Document> {
     })
 }
 
+#[cfg(feature = "documents")]
 fn spreadsheet(path: &Path) -> anyhow::Result<Document> {
     use calamine::Reader as _;
     let mut workbook = calamine::open_workbook_auto(path)?;
@@ -313,8 +333,10 @@ fn spreadsheet(path: &Path) -> anyhow::Result<Document> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "documents")]
     use std::io::Write as _;
 
+    #[cfg(feature = "documents")]
     fn zipped(entries: &[(&str, &str)]) -> Vec<u8> {
         let mut buffer = std::io::Cursor::new(Vec::new());
         {
@@ -351,8 +373,9 @@ mod tests {
         assert_eq!(small.width(), 1568);
     }
 
+    #[cfg(feature = "documents")]
     #[test]
-    fn office_files_and_notebooks_read_as_text() {
+    fn office_files_read_as_text() {
         let docx = zipped(&[(
             "word/document.xml",
             r#"<w:document xmlns:w="w"><w:body><w:p><w:r><w:t>Hello</w:t></w:r><w:r><w:t> world</w:t></w:r></w:p><w:p><w:r><w:t>Second</w:t></w:r></w:p></w:body></w:document>"#,
@@ -373,6 +396,10 @@ mod tests {
         ]);
         let slides = read(Path::new("a.pptx"), &pptx, None).unwrap().text;
         assert!(slides.find("One").unwrap() < slides.find("Two").unwrap());
+    }
+
+    #[test]
+    fn notebooks_read_as_text() {
         let notebook = serde_json::json!({"cells": [
             {"cell_type": "code", "source": ["print(1)\n"], "outputs": [{"output_type": "stream", "text": ["1\n"]}]},
             {"cell_type": "markdown", "source": "# Notes"}
@@ -382,7 +409,19 @@ mod tests {
         assert!(read_back.text.contains("# cell 2 (markdown)"));
     }
 
+    #[cfg(not(feature = "documents"))]
+    #[test]
+    fn pdf_and_office_files_report_disabled_support() {
+        for name in ["a.pdf", "a.docx", "a.xlsx", "a.ods", "a.pptx"] {
+            let path = Path::new(name);
+            assert!(handles(path));
+            let error = read(path, b"", None).err().unwrap();
+            assert!(error.to_string().contains("documents feature"));
+        }
+    }
+
     /// A PDF with one line of text on each page.
+    #[cfg(feature = "documents")]
     fn pdf_with(pages: &[&str]) -> Vec<u8> {
         use lopdf::content::{Content, Operation};
         use lopdf::{Document, Object, Stream, dictionary};
@@ -426,6 +465,7 @@ mod tests {
         out
     }
 
+    #[cfg(feature = "documents")]
     #[test]
     fn pdfs_read_by_page() {
         let pdf = pdf_with(&["Hello first page", "Second page here"]);
@@ -443,6 +483,7 @@ mod tests {
         assert!(read(Path::new("a.pdf"), &pdf, Some("5")).is_err());
     }
 
+    #[cfg(feature = "documents")]
     #[test]
     fn page_ranges() {
         assert_eq!(page_range(None, 9).unwrap(), (1, 9));

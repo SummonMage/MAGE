@@ -11,6 +11,7 @@ mod input;
 mod kanban;
 mod markdown;
 mod memory;
+#[cfg(feature = "model-preview")]
 mod model_preview;
 mod picker;
 mod providers;
@@ -21,6 +22,7 @@ mod select;
 mod settings;
 mod settings_page;
 mod stats;
+#[cfg(feature = "terminal")]
 mod terminal;
 mod theme;
 mod titlebar;
@@ -91,8 +93,6 @@ actions!(
         OpenRecent5,
         OpenEditor,
         StashPrompt,
-        ToggleTerminal,
-        NewTerminalTab,
         ToggleVisualizer,
         ApproveOnce,
         ApproveSession,
@@ -101,6 +101,9 @@ actions!(
         DenyApproval,
     ]
 );
+
+#[cfg(feature = "terminal")]
+actions!(mage, [ToggleTerminal, NewTerminalTab]);
 
 pub(crate) const KEYMAP: &[(&str, &str)] = &[
     ("ctrl-,", "Settings: providers, models and everything else"),
@@ -127,7 +130,9 @@ pub(crate) const KEYMAP: &[(&str, &str)] = &[
     #[cfg(feature = "voice")]
     ("ctrl-x v", "Talk: say a prompt (again to stop)"),
     ("ctrl-x o", "Write the prompt in your editor ($EDITOR)"),
+    #[cfg(feature = "terminal")]
     ("ctrl-`", "Terminal pane: open, focus, hide"),
+    #[cfg(feature = "terminal")]
     ("ctrl-shift-t", "New terminal tab"),
     (
         "ctrl-x s",
@@ -230,10 +235,14 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-x q", Quit, ws),
         KeyBinding::new("ctrl-x o", OpenEditor, ws),
         KeyBinding::new("ctrl-x s", StashPrompt, ws),
+        #[cfg(feature = "terminal")]
         KeyBinding::new("ctrl-`", ToggleTerminal, ws),
+        #[cfg(feature = "terminal")]
         KeyBinding::new("ctrl-shift-t", NewTerminalTab, ws),
         // The same key with shift held, as the hint at the bottom shows it.
+        #[cfg(feature = "terminal")]
         KeyBinding::new("ctrl-~", ToggleTerminal, ws),
+        #[cfg(feature = "terminal")]
         KeyBinding::new("ctrl-x `", ToggleTerminal, ws),
         KeyBinding::new("ctrl-t", CycleEffort, ws),
         KeyBinding::new("f2", CycleRecentModel, ws),
@@ -256,7 +265,7 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new("escape", DenyApproval, Some("Approval")),
     ]);
     // In the terminal these keys are the shell's, not mage's.
-    let terminal = Some("Terminal");
+    #[cfg(feature = "terminal")]
     cx.bind_keys(
         [
             "escape",
@@ -279,7 +288,7 @@ fn bind_keys(cx: &mut App) {
             "alt-5",
             "ctrl-,",
         ]
-        .map(|key| KeyBinding::new(key, gpui::NoAction, terminal)),
+        .map(|key| KeyBinding::new(key, gpui::NoAction, Some("Terminal"))),
     );
     load_user_keybindings(cx);
 }
@@ -473,6 +482,7 @@ pub fn run(
         // for the database writes to land.
         cx.on_app_quit(move |cx| {
             view.update(cx, view::MageView::before_quit);
+            #[cfg(feature = "browser")]
             crate::browser::shut_down();
             for error in crate::store::get().flush() {
                 eprintln!("warning: could not save: {error}");

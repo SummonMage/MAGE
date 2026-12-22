@@ -19,6 +19,7 @@ pub enum Source {
     /// with the entry's id is installed from it (skills, commands, agents, hooks).
     Plugin { repo: &'static str },
     /// An MCP server added to the user's config.
+    #[cfg(feature = "mcp")]
     Mcp {
         url: Option<&'static str>,
         command: &'static [&'static str],
@@ -40,6 +41,7 @@ impl Entry {
         match self.source {
             Source::Skills { .. } => "skills",
             Source::Plugin { .. } => "plugin",
+            #[cfg(feature = "mcp")]
             Source::Mcp { .. } => "MCP server",
         }
     }
@@ -128,6 +130,7 @@ pub const CATALOG: &[Entry] = &[
             paths: &["skills"],
         },
     },
+    #[cfg(feature = "mcp")]
     Entry {
         id: "context7",
         name: "Context7",
@@ -140,6 +143,7 @@ pub const CATALOG: &[Entry] = &[
             command: &[],
         },
     },
+    #[cfg(feature = "mcp")]
     Entry {
         id: "playwright",
         name: "Playwright",
@@ -177,6 +181,7 @@ pub enum Status {
         commit: String,
         skills: Vec<String>,
     },
+    #[cfg(feature = "mcp")]
     Mcp,
     /// Installed as a plugin (`name@marketplace`).
     Plugin {
@@ -187,6 +192,8 @@ pub enum Status {
 }
 
 pub fn status(entry: &Entry, config: &crate::config::Config) -> Status {
+    #[cfg(not(feature = "mcp"))]
+    let _ = config;
     match entry.source {
         Source::Plugin { repo } => match installed_plugin(entry.id, repo) {
             Some((key, p)) => Status::Plugin {
@@ -196,6 +203,7 @@ pub fn status(entry: &Entry, config: &crate::config::Config) -> Status {
             },
             None => Status::NotInstalled,
         },
+        #[cfg(feature = "mcp")]
         Source::Mcp { .. } => {
             if config.mcp.contains_key(entry.id) {
                 Status::Mcp
@@ -232,6 +240,7 @@ pub fn install(entry: &Entry) -> anyhow::Result<String> {
         anyhow::bail!(crate::org::get().refusal("Installing extensions"));
     }
     match &entry.source {
+        #[cfg(feature = "mcp")]
         Source::Mcp { url, command } => {
             crate::config::set_user_mcp(entry.id, *url, command)?;
             Ok(format!(
@@ -256,6 +265,7 @@ pub fn remove(entry: &Entry) -> anyhow::Result<String> {
                 .ok_or_else(|| anyhow::anyhow!("{} isn't installed", entry.name))?;
             crate::plugins::uninstall(&key)
         }
+        #[cfg(feature = "mcp")]
         Source::Mcp { .. } => {
             crate::config::remove_user_mcp(entry.id)?;
             Ok(format!("Removed the {} MCP server.", entry.name))
@@ -467,6 +477,7 @@ pub fn report(config: &crate::config::Config) -> String {
     for entry in CATALOG {
         let state = match status(entry, config) {
             Status::NotInstalled => String::new(),
+            #[cfg(feature = "mcp")]
             Status::Mcp => "  [installed]".into(),
             Status::Plugin {
                 key,

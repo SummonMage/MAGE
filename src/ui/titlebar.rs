@@ -3,6 +3,7 @@
 //! edges; on Windows the system title bar is hidden and the buttons map to the system's
 //! own areas (so snap layouts still work); macOS keeps its traffic lights.
 
+#[cfg(feature = "self-update")]
 use gpui::AppContext as _;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
@@ -42,7 +43,9 @@ impl MageView {
     ) -> AnyElement {
         // What the tabs may use: the width less the icon, the "+" button, a strip to
         // drag the window by, and the window buttons.
-        let controls_width = if draws_controls(window) { 3. * 44. } else { 0. }
+        let controls_width = if draws_controls(window) { 3. * 44. } else { 0. };
+        #[cfg(feature = "self-update")]
+        let controls_width = controls_width
             + if self.update.is_some() {
                 UPDATE_WIDTH
             } else {
@@ -83,7 +86,7 @@ impl MageView {
                 window.show_window_menu(event.position)
             });
 
-        div()
+        let bar = div()
             .id("title-bar")
             .flex()
             .flex_row()
@@ -101,16 +104,18 @@ impl MageView {
                     .h_full()
                     .child(self.render_tab_bar(tab_room, cx)),
             )
-            .child(drag)
-            .when_some(self.render_update_button(cx), |bar, button| {
-                bar.child(button)
-            })
-            .when(draws_controls(window), |bar| bar.child(controls(window)))
+            .child(drag);
+        #[cfg(feature = "self-update")]
+        let bar = bar.when_some(self.render_update_button(cx), |bar, button| {
+            bar.child(button)
+        });
+        bar.when(draws_controls(window), |bar| bar.child(controls(window)))
             .into_any_element()
     }
 
     /// "Update available", beside the window buttons, while a newer release is out:
     /// quiet until hovered, and gone when there's nothing to update.
+    #[cfg(feature = "self-update")]
     fn render_update_button(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         use super::view::UpdateState;
         let (label, tip) = match self.update.as_ref()? {
@@ -159,10 +164,12 @@ impl MageView {
 }
 
 /// The update button's room in the title bar.
+#[cfg(feature = "self-update")]
 const UPDATE_WIDTH: f32 = 170.;
 
 /// A download arrow in the theme's accent color, drawn from SVG (made again only when
 /// the color changes, as with a theme switch).
+#[cfg(feature = "self-update")]
 fn download_icon() -> std::sync::Arc<gpui::Image> {
     static CACHE: std::sync::Mutex<Option<(u32, std::sync::Arc<gpui::Image>)>> =
         std::sync::Mutex::new(None);

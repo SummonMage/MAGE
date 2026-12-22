@@ -18,6 +18,7 @@ pub struct Fixed {
 const ALIASES: &[(&str, &str)] = &[
     ("shell", "bash"),
     ("run_shell", "bash"),
+    #[cfg(feature = "execute")]
     ("execute", "bash"),
     ("run_command", "bash"),
     ("terminal", "bash"),
@@ -283,5 +284,11 @@ mod tests {
         assert_eq!(fixed.input, json!({"command": "ls", "timeout": 5}));
         let fixed = repair("bash", &json!("{\"command\": \"pwd\"}"), &specs()).unwrap();
         assert_eq!(fixed.input, json!({"command": "pwd"}));
+    }
+
+    #[cfg(not(feature = "execute"))]
+    #[test]
+    fn execute_is_not_repaired_into_bash_when_disabled() {
+        assert!(repair("execute", &json!({"command": "pwd"}), &specs()).is_none());
     }
 }

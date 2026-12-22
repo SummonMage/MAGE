@@ -13,8 +13,11 @@ pub(crate) fn descriptions(specs: &mut [ToolSpec]) {
                 "Read new output and status by shell_id. Filter is regex. Use wait_seconds=30 instead of polling."
             }
             "kill_shell" => "Stop a background shell and its children.",
-            "read" => {
+            "read" if cfg!(feature = "documents") => {
                 "Read files or list directories. Lines start at offset 1, limit 2000. PDF pages like 1-3,5. Supports images, notebooks and DOCX."
+            }
+            "read" => {
+                "Read files or list directories. Lines start at offset 1, limit 2000. Supports images and notebooks."
             }
             "write" => "Create or overwrite a whole file, making parent directories.",
             "edit" => "Replace exact text. old_string must be unique unless replace_all.",
@@ -35,8 +38,11 @@ pub(crate) fn descriptions(specs: &mut [ToolSpec]) {
             "git_commit" => {
                 "Commit staged changes with user approval. all also includes unstaged tracked changes."
             }
+            #[cfg(feature = "code-index")]
             "symbols" => "Outline a source file with line ranges.",
+            #[cfg(feature = "code-index")]
             "find_symbol" => "Locate named definitions across the project.",
+            #[cfg(feature = "code-index")]
             "read_symbol" => {
                 "Read a definition with line numbers. Supply path for ambiguous names."
             }
@@ -51,21 +57,26 @@ pub(crate) fn descriptions(specs: &mut [ToolSpec]) {
             "question" => {
                 "Ask 1–5 necessary user decisions, with 2–4 options each. Free text allowed. Don't ask what tools can answer."
             }
+            #[cfg(feature = "execute")]
             "execute" => {
                 "Run JavaScript to batch tools. tools.name({args}) returns text synchronously or throws. Use JSON.parse when needed. Return or print results. No direct I/O."
             }
+            #[cfg(feature = "schedule")]
             "schedule" => {
                 "Only on request, schedule a standalone prompt here while MAGE is open. Requires approval. when: in 2h, daily at 09:00, or cron."
             }
             "kanban" => {
                 "Manage shared boards. list/add need board; move/add need column; read/move/comment/update need card. Use body for comments."
             }
+            #[cfg(all(feature = "cloud", feature = "media-generation"))]
             "generate_image" => {
                 "Generate an image and return its path. Costs money; requires approval. Specify composition/style. size WIDTHxHEIGHT, count 1–4."
             }
+            #[cfg(all(feature = "cloud", feature = "media-generation"))]
             "generate_video" => {
                 "Generate a paid video with approval. Describe scene, camera and motion. 4–10 seconds, 1280x720 or 720x1280."
             }
+            #[cfg(feature = "browser")]
             "browser" => {
                 "Control headless Chrome. navigate(url) or snapshot gives refs for click/type(text,submit)/select(value). Refresh refs after changes. evaluate runs expression; console/network show new events."
             }

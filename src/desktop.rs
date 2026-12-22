@@ -72,6 +72,15 @@ fn announce_icons(theme: &Path) {
     }
 }
 
+/// Whether `exe` is a Cargo build inside a checkout (in a `target/` folder beside a
+/// `Cargo.toml`), rather than an installed copy.
+pub(crate) fn in_cargo_build(exe: &Path) -> bool {
+    exe.ancestors().any(|dir| {
+        dir.file_name().is_some_and(|name| name == "target")
+            && dir.parent().is_some_and(|p| p.join("Cargo.toml").is_file())
+    })
+}
+
 /// What a desktop entry should run for the binary at `exe`, or `None` when it shouldn't
 /// have one.
 ///
@@ -81,7 +90,7 @@ fn announce_icons(theme: &Path) {
 /// runs as `.mage-wrapped` from a wrapper that adds those libraries; the entry runs
 /// the wrapper.
 fn launchable(exe: &Path) -> Option<PathBuf> {
-    if crate::update::in_cargo_build(exe) {
+    if in_cargo_build(exe) {
         return None;
     }
     let name = exe.file_name()?.to_string_lossy();

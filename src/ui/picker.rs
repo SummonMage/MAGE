@@ -40,8 +40,10 @@ pub enum PickerKind {
     Directory,
     Skill,
     Help,
+    #[cfg(feature = "mcp")]
     Mcp,
     Undo,
+    #[cfg(feature = "lsp")]
     Install,
     Memory,
     MemoryAction,

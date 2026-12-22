@@ -100,6 +100,7 @@ pub fn run(mut workspace: Workspace, options: RunOptions) -> anyhow::Result<i32>
             selection.model = workspace.registry.default_model();
         }
         // MCP servers connect before the turn so their tools are on offer.
+        #[cfg(feature = "mcp")]
         if !workspace.mcp.is_empty() {
             workspace.mcp.connect_all().await;
             for server in workspace.mcp.snapshot() {
@@ -493,6 +494,7 @@ pub fn run(mut workspace: Workspace, options: RunOptions) -> anyhow::Result<i32>
         if let Err(error) = session.save() {
             eprintln!("warning: could not save the session: {error}");
         }
+        #[cfg(feature = "browser")]
         crate::browser::shut_down();
         for error in crate::store::get().flush() {
             eprintln!("warning: could not save the session: {error}");

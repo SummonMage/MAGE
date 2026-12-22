@@ -177,7 +177,12 @@ impl MageView {
                 items.push(action(
                     "trust",
                     "Review and allow its hooks".into(),
-                    "Its hooks and MCP servers are off until you allow them".into(),
+                    if cfg!(feature = "mcp") {
+                        "Its hooks and MCP servers are off until you allow them"
+                    } else {
+                        "Its hooks are off until you allow them"
+                    }
+                    .into(),
                 ));
             }
             if p.enabled {
@@ -203,7 +208,9 @@ impl MageView {
                 Source::Plugin { repo } => format!(
                     "Adds github.com/{repo} as a marketplace and installs the plugin. You approve any hooks it runs."
                 ),
+                #[cfg(feature = "mcp")]
                 Source::Mcp { url: Some(url), .. } => format!("Adds a hosted MCP server: {url}"),
+                #[cfg(feature = "mcp")]
                 Source::Mcp { command, .. } => {
                     format!("Adds an MCP server that runs `{}`", command.join(" "))
                 }
@@ -224,6 +231,7 @@ impl MageView {
                     ));
                     items.push(action("remove", "Remove".into(), String::new()));
                 }
+                #[cfg(feature = "mcp")]
                 Status::Mcp => items.push(action("remove", "Remove".into(), source)),
                 Status::Plugin { key, .. } => {
                     plugin_actions(&mut items, &key);
@@ -239,7 +247,12 @@ impl MageView {
                 items.push(action(
                     "install",
                     format!("Install {key}"),
-                    "You approve any hooks or MCP servers it runs".into(),
+                    if cfg!(feature = "mcp") {
+                        "You approve any hooks or MCP servers it runs"
+                    } else {
+                        "You approve any hooks it runs"
+                    }
+                    .into(),
                 ));
             }
         } else if let Some(name) = target.strip_prefix("market:") {
@@ -435,14 +448,15 @@ impl MageView {
             .hooks
             .iter()
             .map(|h| info(format!("hook  {h}")))
-            .chain(
-                approval
-                    .review
-                    .mcp
-                    .iter()
-                    .map(|m| info(format!("MCP   {m}"))),
-            )
             .collect();
+        #[cfg(feature = "mcp")]
+        items.extend(
+            approval
+                .review
+                .mcp
+                .iter()
+                .map(|m| info(format!("MCP   {m}"))),
+        );
         let installing = approval.pending.is_some();
         items.push(item(
             "allow".into(),
@@ -458,7 +472,12 @@ impl MageView {
         if installing {
             items.push(item(
                 "without".into(),
-                "Install with hooks and MCP servers off".into(),
+                if cfg!(feature = "mcp") {
+                    "Install with hooks and MCP servers off"
+                } else {
+                    "Install with hooks off"
+                }
+                .into(),
                 "Skills, commands and agents still work; allow the rest later".into(),
                 "Decide",
                 false,
@@ -533,6 +552,7 @@ impl MageView {
                     self.ws.config = config;
                 }
                 self.ws.reload_context();
+                #[cfg(feature = "mcp")]
                 self.connect_mcp(None, cx);
                 self.show_toast(message, false, cx);
             }

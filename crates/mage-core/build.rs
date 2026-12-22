@@ -1,6 +1,17 @@
-//! Build the optional Linux Assist capture backend.
+//! Record updater build features and build the optional Linux Assist capture backend.
 
 fn main() {
+    if std::env::var_os("CARGO_FEATURE_SELF_UPDATE").is_some() {
+        let mut features: Vec<_> = std::env::vars()
+            .filter_map(|(name, _)| name.strip_prefix("CARGO_FEATURE_").map(str::to_owned))
+            .collect();
+        features.sort_unstable();
+        println!(
+            "cargo:rustc-env=MAGE_UPDATE_FEATURES={}",
+            features.join(",")
+        );
+    }
+
     println!("cargo:rustc-check-cfg=cfg(assist_gpu)");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux")
         && std::env::var_os("CARGO_FEATURE_ASSIST").is_some()

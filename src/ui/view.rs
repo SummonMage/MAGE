@@ -75,7 +75,7 @@ pub(super) struct SlashItem {
     pub name: String,
     pub description: String,
     pub skill: bool,
-    /// Shown in the popup: `/name` or `@server:uri`.
+    /// The command or mention shown in the popup.
     pub label: String,
     /// The prompt's text after choosing it.
     pub insert: String,
@@ -151,6 +151,7 @@ pub(super) const COMMANDS: &[(&str, &str, &[&str])] = &[
         "Goal: keep working until an objective is met: /goal <objective>, /goal pause|resume|clear",
         &[],
     ),
+    #[cfg(feature = "schedule")]
     (
         "loop",
         "Loop: send a prompt every so often while mage is open: /loop 10m <prompt>, /loop stop",
@@ -173,6 +174,7 @@ pub(super) const COMMANDS: &[(&str, &str, &[&str])] = &[
     ),
     ("cd", "Change the working directory: /cd <dir>", &[]),
     ("sidebar", "Toggle the sidebar", &[]),
+    #[cfg(feature = "mcp")]
     ("mcp", "MCP servers: status and reconnect", &["mcps"]),
     ("tab", "Open a new tab", &["newtab"]),
     (
@@ -214,7 +216,11 @@ pub(super) const COMMANDS: &[(&str, &str, &[&str])] = &[
     ),
     (
         "extensions",
-        "Extensions: skill packs, plugins and MCP servers",
+        if cfg!(feature = "mcp") {
+            "Extensions: skill packs, plugins and MCP servers"
+        } else {
+            "Extensions: skill packs and plugins"
+        },
         &["plugins", "marketplace", "install"],
     ),
     (
@@ -328,8 +334,11 @@ pub struct MageView {
     /// Bumped whenever a turn starts, which stops cache warming for the last one.
     pub(super) warm_generation: u64,
     /// Each terminal tab owns its shell, even while the pane is hidden.
+    #[cfg(feature = "terminal")]
     pub(super) terminals: Vec<Entity<super::terminal::TerminalPane>>,
+    #[cfg(feature = "terminal")]
     pub(super) active_terminal: usize,
+    #[cfg(feature = "terminal")]
     pub(super) terminal_open: bool,
     /// The analytics view, while it's open.
     pub(super) stats: Option<super::stats::Stats>,
@@ -353,6 +362,7 @@ pub struct MageView {
     #[cfg_attr(not(feature = "kanban"), allow(dead_code))]
     pub(super) kanban_remote: bool,
     /// A newer release the launch check found, and how far installing it has got.
+    #[cfg(feature = "self-update")]
     pub(super) update: Option<UpdateState>,
     /// Players for the videos in the transcript, by file.
     pub(super) players:
@@ -391,6 +401,7 @@ pub struct MageView {
     pub(super) stash: Vec<String>,
     /// Output of `!command`s, attached to the next message.
     pub(super) shell_context: Vec<String>,
+    #[cfg(feature = "schedule")]
     /// Prompts sent on a schedule, by tab: every, the prompt, when it was last sent.
     pub(super) loops: HashMap<u64, (Duration, String, Instant)>,
     pub(super) approval_focus: gpui::FocusHandle,
@@ -420,6 +431,7 @@ pub struct MageView {
     /// The repository's branch and changes, for the sidebar.
     pub(super) git: Option<crate::git::Status>,
     /// A language server the user may install: (name, command).
+    #[cfg(feature = "lsp")]
     pub(super) pending_install: Option<(String, String)>,
     /// The memory the action picker is about.
     pub(super) memory_target: Option<i64>,
@@ -543,8 +555,11 @@ impl MageView {
             goals: HashMap::new(),
             stash: Vec::new(),
             warm_generation: 0,
+            #[cfg(feature = "terminal")]
             terminals: Vec::new(),
+            #[cfg(feature = "terminal")]
             active_terminal: 0,
+            #[cfg(feature = "terminal")]
             terminal_open: false,
             stats: None,
             #[cfg(feature = "local-voice")]
@@ -560,11 +575,13 @@ impl MageView {
             showing_kanban: false,
             kanban_server_input: None,
             kanban_remote: false,
+            #[cfg(feature = "self-update")]
             update: None,
             players: Default::default(),
             #[cfg(feature = "web-ui")]
             web: None,
             shell_context: Vec::new(),
+            #[cfg(feature = "schedule")]
             loops: HashMap::new(),
             approval_focus: cx.focus_handle(),
             focus_approval: false,
@@ -585,6 +602,7 @@ impl MageView {
             diff_view: None,
             hooks_warned: false,
             git: None,
+            #[cfg(feature = "lsp")]
             pending_install: None,
             memory_target: None,
             profile_target: None,
@@ -608,21 +626,27 @@ impl MageView {
             _subscription: subscription,
         };
         view.discover_models(cx);
+        #[cfg(feature = "self-update")]
         view.check_for_update(cx);
         view.refresh_git(cx);
+        #[cfg(feature = "schedule")]
         view.run_scheduled_jobs(cx);
         #[cfg(feature = "web-ui")]
         if crate::state::State::load().web_ui.or(view.ws.config.web_ui) == Some(true) {
             view.set_web_ui(true, false, cx);
         }
         // Build the symbol index in the background so the first lookup is quick.
-        let cwd = view.ws.cwd.clone();
-        crate::runtime::spawn(async move {
-            let _ = tokio::task::spawn_blocking(move || {
-                crate::code_index::for_project(&cwd).and_then(|index| index.refresh())
-            })
-            .await;
-        });
+        #[cfg(feature = "code-index")]
+        {
+            let cwd = view.ws.cwd.clone();
+            crate::runtime::spawn(async move {
+                let _ = tokio::task::spawn_blocking(move || {
+                    crate::code_index::for_project(&cwd).and_then(|index| index.refresh())
+                })
+                .await;
+            });
+        }
+        #[cfg(feature = "mcp")]
         view.connect_mcp(None, cx);
         // Turns that were running when mage last stopped: repair them before any tab
         // loads them, then offer to continue. A repair snapshots the project, which can
@@ -678,6 +702,7 @@ impl MageView {
     }
 
     /// Asks before installing a language server (from the sidebar).
+    #[cfg(feature = "lsp")]
     pub(super) fn offer_install(
         &mut self,
         name: String,
@@ -689,6 +714,7 @@ impl MageView {
         self.open_picker(PickerKind::Install, window, cx);
     }
 
+    #[cfg(feature = "lsp")]
     fn install_items(&self) -> Vec<PickerItem> {
         let Some((name, command)) = &self.pending_install else {
             return Vec::new();
@@ -712,6 +738,7 @@ impl MageView {
         ]
     }
 
+    #[cfg(feature = "lsp")]
     fn run_install(&mut self, cx: &mut Context<Self>) {
         let Some((name, command)) = self.pending_install.take() else {
             return;
@@ -982,6 +1009,7 @@ impl MageView {
                     });
                 }
             }
+            #[cfg(feature = "mcp")]
             for prompt in self.ws.mcp.prompts() {
                 let command = prompt.command();
                 if command.to_lowercase().contains(&query) {
@@ -1021,9 +1049,10 @@ impl MageView {
         } else if let Some(word) = text.rsplit(char::is_whitespace).next()
             && let Some(query) = word.strip_prefix('@')
         {
-            // `@server:uri` attaches an MCP resource.
             let query = query.to_lowercase();
             let before = &text[..text.len() - word.len()];
+            // `@server:uri` attaches an MCP resource.
+            #[cfg(feature = "mcp")]
             for resource in self.ws.mcp.resources() {
                 let reference = format!("{}:{}", resource.server, resource.uri);
                 if reference.to_lowercase().contains(&query)
@@ -1073,10 +1102,8 @@ impl MageView {
         };
         self.autocomplete.clear();
         let takes_args = item.skill
-            || matches!(
-                item.name.as_str(),
-                "rename" | "cd" | "btw" | "goal" | "loop"
-            );
+            || matches!(item.name.as_str(), "rename" | "cd" | "btw" | "goal")
+            || (cfg!(feature = "schedule") && item.name == "loop");
         let mention = item.label.starts_with('@');
         if run && !takes_args && !mention {
             self.input.update(cx, |input, cx| input.set_text("", cx));
@@ -1223,6 +1250,7 @@ impl MageView {
                     serde_json::json!({"files": self.ws.instructions.len(), "skills": self.ws.skills.len()}),
                     false,
                 );
+                #[cfg(feature = "mcp")]
                 self.connect_mcp(None, cx);
                 let text = format!(
                     "Reloaded: {} instruction file(s), {} skill(s).",
@@ -1264,6 +1292,7 @@ impl MageView {
             Some("web") => self.web_command(cx),
             Some("editor") => self.open_editor(cx),
             Some("stash") => self.stash_prompt(args, cx),
+            #[cfg(feature = "schedule")]
             Some("loop") => self.loop_command(args, cx),
             Some("rename") => {
                 if !args.is_empty() {
@@ -1278,6 +1307,7 @@ impl MageView {
             Some("sidebar") => self.toggle_sidebar(window, cx),
             #[cfg(feature = "visualizer")]
             Some("visualizer") => self.visualizer_command(args, window, cx),
+            #[cfg(feature = "mcp")]
             Some("mcp") => self.open_picker(PickerKind::Mcp, window, cx),
             Some("tab") => {
                 self.new_tab(window, cx);
@@ -1447,6 +1477,7 @@ impl MageView {
                 );
                 self.new_session(cx);
                 self.discover_models(cx);
+                #[cfg(feature = "mcp")]
                 self.connect_mcp(None, cx);
                 let shown = self.ws.short_cwd();
                 self.show_toast(format!("Now in {shown}"), false, cx);
@@ -1708,6 +1739,7 @@ impl MageView {
         }
     }
 
+    #[cfg(feature = "schedule")]
     /// Runs scheduled jobs as they come due, while this window is open: each as a
     /// headless turn in its own session, with a notification when it's done.
     fn run_scheduled_jobs(&mut self, cx: &mut Context<Self>) {
@@ -1870,6 +1902,7 @@ impl MageView {
 
     /// ctrl-`: opens the terminal pane (a new shell if there's none or it exited),
     /// focuses it when it's open but not focused, and hides it when it is.
+    #[cfg(feature = "terminal")]
     pub(super) fn toggle_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let focused = self
             .terminals
@@ -1895,6 +1928,7 @@ impl MageView {
         }
     }
 
+    #[cfg(feature = "terminal")]
     pub(super) fn new_terminal_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         use super::terminal::{TerminalEvent, TerminalPane};
         let pane = cx.new(|cx| TerminalPane::new(&self.ws.cwd, cx));
@@ -1924,6 +1958,7 @@ impl MageView {
         self.select_terminal(self.terminals.len() - 1, window, cx);
     }
 
+    #[cfg(feature = "terminal")]
     fn remove_terminal(&mut self, cx: &mut Context<Self>) {
         let closed = self.terminals.remove(self.active_terminal);
         self.active_terminal = self
@@ -1934,6 +1969,7 @@ impl MageView {
         }
     }
 
+    #[cfg(feature = "terminal")]
     fn select_terminal(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(pane) = self.terminals.get(index) else {
             return;
@@ -2363,6 +2399,7 @@ impl MageView {
         cx.notify();
     }
 
+    #[cfg(feature = "schedule")]
     /// `/loop <interval> <prompt>` and `/loop stop`.
     fn loop_command(&mut self, args: &str, cx: &mut Context<Self>) {
         let tab = self.tab_id;
@@ -2651,12 +2688,18 @@ impl MageView {
         cx.notify();
     }
 
+    #[cfg(feature = "terminal")]
     fn terminal_beside(&self, cx: &gpui::App) -> bool {
         self.terminal_open
             && self
                 .terminals
                 .get(self.active_terminal)
                 .is_some_and(|t| t.read(cx).dock.beside())
+    }
+
+    #[cfg(not(feature = "terminal"))]
+    fn terminal_beside(&self, _: &gpui::App) -> bool {
+        false
     }
 
     pub(super) fn sidebar_visible(&self, window: &Window, cx: &gpui::App) -> bool {
@@ -2716,8 +2759,10 @@ impl MageView {
             }
             PickerKind::Skill => ("Skills", self.skill_items(), true),
             PickerKind::Help => ("Keybindings", help_items(), false),
+            #[cfg(feature = "mcp")]
             PickerKind::Mcp => ("MCP servers", self.mcp_items(), true),
             PickerKind::Undo => ("Undo", self.undo_items(), true),
+            #[cfg(feature = "lsp")]
             PickerKind::Install => ("Install a language server", self.install_items(), true),
             PickerKind::Memory => ("Memory", self.memory_items(), true),
             PickerKind::MemoryAction => ("Memory", self.memory_action_items(), true),
@@ -2835,6 +2880,7 @@ impl MageView {
             PickerKind::Recover => self.recover(&id, window, cx),
             PickerKind::Settings => self.open_setting(&id, window, cx),
             PickerKind::SettingsValue => self.apply_setting(&id, window, cx),
+            #[cfg(feature = "lsp")]
             PickerKind::Install => {
                 if id == "install" {
                     self.run_install(cx);
@@ -2842,6 +2888,7 @@ impl MageView {
                     self.pending_install = None;
                 }
             }
+            #[cfg(feature = "mcp")]
             PickerKind::Mcp => {
                 if let Some(name) = id.strip_prefix("signin:") {
                     self.sign_in_mcp(name.to_owned(), cx);
@@ -3097,6 +3144,7 @@ fn session_picker_items(
         .collect()
 }
 
+#[cfg(feature = "schedule")]
 pub(super) fn humantime(every: Duration) -> String {
     let s = every.as_secs();
     if s.is_multiple_of(3600) {
@@ -3292,6 +3340,7 @@ impl MageView {
 
 impl MageView {
     /// Connects the MCP servers (or one of them) in the background.
+    #[cfg(feature = "mcp")]
     pub(super) fn connect_mcp(&mut self, server: Option<String>, cx: &mut Context<Self>) {
         let hub = self.ws.mcp.clone();
         if hub.is_empty() {
@@ -3313,6 +3362,7 @@ impl MageView {
 
     /// OAuth sign-in for an MCP server: opens the browser, waits for the callback,
     /// then reconnects.
+    #[cfg(feature = "mcp")]
     pub(super) fn sign_in_mcp(&mut self, name: String, cx: &mut Context<Self>) {
         let hub = self.ws.mcp.clone();
         let (url_tx, url_rx) = tokio::sync::oneshot::channel::<String>();
@@ -3347,6 +3397,7 @@ impl MageView {
         .detach();
     }
 
+    #[cfg(feature = "mcp")]
     fn mcp_items(&self) -> Vec<PickerItem> {
         let mut items: Vec<PickerItem> = self
             .ws
@@ -3510,6 +3561,7 @@ impl MageView {
             self.git = None;
             self.refresh_git(cx);
             self.discover_models(cx);
+            #[cfg(feature = "mcp")]
             self.connect_mcp(None, cx);
         }
         self.session = tab.session;
@@ -4529,10 +4581,11 @@ pub(super) fn new_transcript() -> ListState {
     ListState::new(0, ListAlignment::Top, px(1200.))
 }
 
+#[cfg(feature = "self-update")]
 impl MageView {
     /// With `update_check = true`: once a day, a notice when a newer mage is out.
     fn check_for_update(&mut self, cx: &mut Context<Self>) {
-        if !cfg!(feature = "cloud") || self.ws.config.update_check == Some(false) {
+        if !crate::update::available_for_build() || self.ws.config.update_check == Some(false) {
             return;
         }
         let http = self.ws.http.clone();
@@ -4632,6 +4685,7 @@ impl MageView {
 }
 
 /// A newer mage, and how far installing it has got (the title bar's update button).
+#[cfg(feature = "self-update")]
 #[derive(Clone, Debug)]
 pub(super) enum UpdateState {
     Available(crate::update::Available),
@@ -4806,24 +4860,26 @@ fn background_shell_lines(command: &str, log: &[u8]) -> Vec<gpui::SharedString> 
 #[derive(Default)]
 struct SidebarPreference {
     normal: Option<bool>,
+    #[cfg(feature = "terminal")]
     beside_terminal: bool,
 }
 
 impl SidebarPreference {
-    fn visible(&self, beside: bool, wide: bool) -> bool {
-        if beside {
-            self.beside_terminal
-        } else {
-            self.normal.unwrap_or(wide)
+    fn visible(&self, _beside: bool, wide: bool) -> bool {
+        #[cfg(feature = "terminal")]
+        if _beside {
+            return self.beside_terminal;
         }
+        self.normal.unwrap_or(wide)
     }
 
-    fn set(&mut self, beside: bool, visible: bool) {
-        if beside {
+    fn set(&mut self, _beside: bool, visible: bool) {
+        #[cfg(feature = "terminal")]
+        if _beside {
             self.beside_terminal = visible;
-        } else {
-            self.normal = Some(visible);
+            return;
         }
+        self.normal = Some(visible);
     }
 }
 
@@ -4832,6 +4888,18 @@ mod open_tabs_tests {
     use super::{Agent, OpenTabs, Session};
     use std::path::Path;
 
+    #[test]
+    fn sidebar_follows_width_until_toggled() {
+        let mut sidebar = super::SidebarPreference::default();
+        assert!(!sidebar.visible(false, false));
+        assert!(sidebar.visible(false, true));
+        sidebar.set(false, true);
+        assert!(sidebar.visible(false, false));
+        sidebar.set(false, false);
+        assert!(!sidebar.visible(false, true));
+    }
+
+    #[cfg(feature = "terminal")]
     #[test]
     fn side_docked_shells_have_an_independent_sidebar_preference() {
         use crate::state::TerminalDock;
@@ -4991,7 +5059,7 @@ mod editor_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "schedule"))]
 mod interval_tests {
     use std::time::Duration;
 

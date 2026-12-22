@@ -36,8 +36,11 @@ pub struct AgentDef {
 }
 
 pub const READ_ONLY_TOOLS: &[&str] = &[
+    #[cfg(feature = "code-index")]
     "symbols",
+    #[cfg(feature = "code-index")]
     "find_symbol",
+    #[cfg(feature = "code-index")]
     "read_symbol",
     "read",
     "glob",

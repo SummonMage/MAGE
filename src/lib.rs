@@ -14,6 +14,7 @@ mod agent;
 mod assist;
 mod background;
 mod batch;
+#[cfg(feature = "browser")]
 mod browser;
 mod catalog;
 #[cfg(feature = "cloud")]
@@ -22,15 +23,18 @@ mod checkpoint;
 mod claude_code;
 #[cfg(feature = "desktop")]
 mod cli;
+#[cfg(feature = "code-index")]
 mod code_index;
 mod commands;
 mod config;
 mod context;
 mod delegate;
 mod desktop;
+#[cfg(feature = "desktop-tool")]
 mod desktop_control;
 mod docs;
 mod doctor;
+#[cfg(feature = "execute")]
 mod execute;
 mod export;
 mod format;
@@ -49,10 +53,13 @@ mod learn;
 #[cfg(feature = "local-voice")]
 mod local_voice;
 mod logging;
+#[cfg(feature = "lsp")]
 mod lsp;
+#[cfg(feature = "mcp")]
 mod mcp;
+#[cfg(feature = "mcp")]
 mod mcp_media;
-#[cfg(feature = "cloud")]
+#[cfg(all(feature = "cloud", feature = "media-generation"))]
 mod media;
 mod memory;
 mod memory_service;
@@ -61,6 +68,8 @@ mod muse;
 mod network;
 mod noise;
 mod notes;
+#[cfg(any(feature = "cloud", feature = "mcp"))]
+mod oauth_callback;
 mod org;
 mod patch;
 mod plugins;
@@ -78,6 +87,7 @@ mod rg;
 mod rpc;
 mod runtime;
 mod sandbox;
+#[cfg(feature = "schedule")]
 mod schedule;
 mod sdk;
 mod secrets;
@@ -91,6 +101,7 @@ mod tools;
 mod transfer;
 #[cfg(feature = "desktop")]
 mod ui;
+#[cfg(feature = "self-update")]
 mod update;
 mod usage;
 #[cfg(feature = "visualizer")]

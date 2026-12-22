@@ -5,30 +5,83 @@
 //! from the key built into mage, and the downloaded archive matches its sum. The old
 //! binary is kept next to the new one (`mage.old`) to roll back. Copies installed by
 //! Nix update through Nix; an AppImage replaces its own file. Builds only update to
-//! the same build type, and air-gapped builds have no updater.
+//! the same build type.
 
-#![cfg_attr(not(feature = "cloud"), allow(dead_code))]
+// The CLI and window are the only consumers of the updater.
+#![cfg_attr(not(feature = "desktop"), allow(dead_code))]
 
 use std::path::{Path, PathBuf};
 
-const REPO: &str = "LiveLaughLizard/mage";
+const REPO: &str = "SummonMage/MAGE";
 
 /// The release signing key (minisign). Releases not signed by it are never applied.
 const PUBLIC_KEY: &str = "RWSB2eYkIqYziyN/g52gBI5oDby9+F9PLP3jTQFlPsGzWlnrtoDgae+Z";
 
-/// This binary's build type, as release archives name it.
-pub fn flavor() -> &'static str {
-    if cfg!(feature = "force-sandbox") {
-        "strict"
-    } else if !cfg!(feature = "cloud") {
-        "airgap"
-    } else if !cfg!(feature = "china") && !cfg!(feature = "intl") {
-        "us"
-    } else if !cfg!(feature = "china") {
-        "no-china"
-    } else {
-        "default"
+/// Capabilities shared by the four updatable profiles in `justfile`.
+const RELEASE_FEATURES: &[&str] = &[
+    "BROWSER",
+    "CLOUD",
+    "CODE_INDEX",
+    "DESKTOP",
+    "DESKTOP_TOOL",
+    "DOCUMENTS",
+    "EXECUTE",
+    "KANBAN",
+    "LANG_C",
+    "LANG_CPP",
+    "LANG_GO",
+    "LANG_JAVA",
+    "LANG_JAVASCRIPT",
+    "LANG_PYTHON",
+    "LANG_RUST",
+    "LANG_TYPESCRIPT",
+    "LOCAL_VOICE",
+    "LSP",
+    "MCP",
+    "MEDIA_GENERATION",
+    "MODEL_PREVIEW",
+    "SCHEDULE",
+    "SELF_UPDATE",
+    "TERMINAL",
+    "TREE_SITTER",
+    "VISUALIZER",
+    "VOICE",
+];
+
+/// Only an exact match can be replaced by an official release. `languages` is an
+/// alias; the actual individual grammars must all match.
+fn release_flavor<'a>(features: impl Iterator<Item = &'a str> + Clone) -> Option<&'static str> {
+    let features = features.filter(|feature| *feature != "LANGUAGES");
+    let count = features.clone().count();
+    let has = |name| features.clone().any(|feature| feature == name);
+    if !RELEASE_FEATURES.iter().all(|feature| has(*feature)) {
+        return None;
     }
+    [
+        ("default", &["CHINA", "INTL", "WEB_UI", "YOLO"][..]),
+        ("no-china", &["INTL", "YOLO"][..]),
+        ("us", &["YOLO"][..]),
+        ("strict", &["CHINA", "FORCE_SANDBOX", "INTL"][..]),
+    ]
+    .into_iter()
+    .find(|(_, extra)| {
+        count == RELEASE_FEATURES.len() + extra.len() && extra.iter().all(|feature| has(*feature))
+    })
+    .map(|(flavor, _)| flavor)
+}
+
+fn build_flavor() -> anyhow::Result<&'static str> {
+    release_flavor(env!("MAGE_UPDATE_FEATURES").split(',')).ok_or_else(|| {
+        anyhow::anyhow!(
+            "this build's features don't match an official release; rebuild it to update"
+        )
+    })
+}
+
+/// Whether an official update preserves this build's features.
+#[cfg(feature = "desktop")]
+pub fn available_for_build() -> bool {
+    build_flavor().is_ok()
 }
 
 /// `1.2.3` → (1, 2, 3); a `v` prefix and pre-release suffixes are ignored.
@@ -54,6 +107,7 @@ pub struct Release {
 
 /// The newest release, if it's newer than this binary.
 pub async fn newer(http: &reqwest::Client) -> anyhow::Result<Option<Release>> {
+    build_flavor()?;
     let response = http
         .get(format!(
             "https://api.github.com/repos/{REPO}/releases/latest"
@@ -120,27 +174,18 @@ pub fn install_kind() -> anyhow::Result<Install> {
     if exe.starts_with("/nix/store") {
         return Ok(Install::Nix);
     }
-    if in_cargo_build(&exe) {
+    if crate::desktop::in_cargo_build(&exe) {
         return Ok(Install::Development);
     }
     Ok(Install::Binary(exe))
 }
 
-/// Whether `exe` is a cargo build inside a checkout (in a `target/` folder beside a
-/// `Cargo.toml`), rather than an installed copy.
-pub fn in_cargo_build(exe: &Path) -> bool {
-    exe.ancestors().any(|dir| {
-        dir.file_name().is_some_and(|name| name == "target")
-            && dir.parent().is_some_and(|p| p.join("Cargo.toml").is_file())
-    })
-}
-
 /// The asset this copy needs from a release.
-fn asset_name(release: &Release, install: &Install) -> String {
+fn asset_name(release: &Release, install: &Install, flavor: &str) -> String {
     let arch = std::env::consts::ARCH;
     match install {
-        Install::AppImage(_) => format!("mage-{}-{}-{arch}.AppImage", release.version, flavor()),
-        _ => format!("mage-{}-{}-{arch}-linux.tar.gz", release.version, flavor()),
+        Install::AppImage(_) => format!("mage-{}-{flavor}-{arch}.AppImage", release.version),
+        _ => format!("mage-{}-{flavor}-{arch}-linux.tar.gz", release.version),
     }
 }
 
@@ -260,6 +305,7 @@ pub async fn install_newer(http: &reqwest::Client) -> anyhow::Result<Option<Stri
 /// Downloads `release`, checks its signature and sum, and puts it in place of this
 /// copy. Returns what happened.
 async fn install(http: &reqwest::Client, release: &Release) -> anyhow::Result<String> {
+    let flavor = build_flavor()?;
     let install = install_kind()?;
     match install {
         Install::Nix => anyhow::bail!(
@@ -273,7 +319,7 @@ async fn install(http: &reqwest::Client, release: &Release) -> anyhow::Result<St
         ),
         Install::Binary(_) | Install::AppImage(_) => {}
     }
-    let name = asset_name(release, &install);
+    let name = asset_name(release, &install, flavor);
     let url_of = |file: &str| {
         release
             .assets
@@ -341,6 +387,7 @@ const RECHECK_AFTER: i64 = 3600;
 /// newer release is out. A failed check (offline, GitHub down) says nothing and is
 /// tried again next launch.
 pub async fn check_at_launch(http: &reqwest::Client) -> Option<Available> {
+    build_flavor().ok()?;
     let store = crate::store::get();
     let now = chrono::Utc::now().timestamp();
     let last: i64 = store
@@ -380,6 +427,7 @@ fn remembered(saved: &str) -> Option<Available> {
 /// AppImage. Nix installs update through Nix, and macOS and Windows from the download.
 pub fn can_self_update() -> bool {
     cfg!(target_os = "linux")
+        && build_flavor().is_ok()
         && matches!(
             install_kind(),
             Ok(Install::Binary(_) | Install::AppImage(_))
@@ -397,6 +445,52 @@ pub fn updated_program() -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn matches_the_exact_capabilities_of_each_release_flavor() {
+        for (expected, extras) in [
+            ("default", &["CHINA", "INTL", "WEB_UI", "YOLO"][..]),
+            ("no-china", &["INTL", "YOLO"][..]),
+            ("us", &["YOLO"][..]),
+            ("strict", &["CHINA", "FORCE_SANDBOX", "INTL"][..]),
+        ] {
+            let mut features = RELEASE_FEATURES.to_vec();
+            features.extend_from_slice(extras);
+            assert_eq!(release_flavor(features.iter().copied()), Some(expected));
+            features.push("LANGUAGES");
+            assert_eq!(release_flavor(features.iter().copied()), Some(expected));
+
+            for omitted in RELEASE_FEATURES {
+                assert_eq!(
+                    release_flavor(
+                        features
+                            .iter()
+                            .copied()
+                            .filter(|feature| feature != omitted)
+                    ),
+                    None,
+                    "{expected} without {omitted}",
+                );
+            }
+            for extra in ["ASSIST", "KANBAN_SAML", "FUTURE_FEATURE"] {
+                features.push(extra);
+                assert_eq!(release_flavor(features.iter().copied()), None);
+                features.pop();
+            }
+        }
+    }
+
+    #[test]
+    fn combining_profile_flags_does_not_pick_an_approximate_match() {
+        let features = RELEASE_FEATURES.iter().copied().chain([
+            "CHINA",
+            "INTL",
+            "FORCE_SANDBOX",
+            "WEB_UI",
+            "YOLO",
+        ]);
+        assert_eq!(release_flavor(features), None);
+    }
 
     #[test]
     fn versions_compare() {

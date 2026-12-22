@@ -33,12 +33,12 @@ there, like `claude` or `opencode` do in a terminal:
 ## Install
 
 Download the archive or AppImage for your system from the
-[releases](https://github.com/LiveLaughLizard/mage/releases) and put `mage` on your
+[releases](https://github.com/SummonMage/MAGE/releases) and put `mage` on your
 PATH, or with Nix:
 
 ```sh
-nix run github:LiveLaughLizard/mage            # try it
-nix profile install github:LiveLaughLizard/mage
+nix run github:SummonMage/MAGE            # try it
+nix profile install github:SummonMage/MAGE
 ```
 
 `mage update` installs new releases. Other platforms, build types and building from

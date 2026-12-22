@@ -39,6 +39,7 @@ pub struct State {
     #[serde(default)]
     pub model: Option<String>,
     /// The terminal pane's height in logical pixels, as last dragged or resized.
+    /// Keep the layout fields readable and writable even without the terminal feature.
     #[serde(default)]
     pub terminal_height: Option<f32>,
     /// Which side of the window the terminal pane is docked to, from its options menu.
@@ -113,6 +114,7 @@ pub enum TerminalDock {
     Right,
 }
 
+#[cfg(all(feature = "desktop", feature = "terminal"))]
 impl TerminalDock {
     pub const ALL: [TerminalDock; 4] = [Self::Top, Self::Bottom, Self::Left, Self::Right];
 
@@ -128,5 +130,25 @@ impl TerminalDock {
     /// Whether the pane stands beside the conversation (so its width is what resizes).
     pub fn beside(self) -> bool {
         matches!(self, Self::Left | Self::Right)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn state_updates_preserve_terminal_layout() {
+        let layout = serde_json::json!({
+            "terminal_height": 160.,
+            "terminal_dock": "right",
+            "terminal_width": 300.,
+        });
+        let mut state: State = serde_json::from_value(layout.clone()).unwrap();
+        state.welcomed = true;
+        let saved = serde_json::to_value(state).unwrap();
+        for (key, value) in layout.as_object().unwrap() {
+            assert_eq!(&saved[key], value);
+        }
     }
 }

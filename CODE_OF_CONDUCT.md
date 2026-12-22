@@ -108,7 +108,7 @@ of Conduct reinforces encouraged behaviors and norms that can help avoid conflic
 minimize harm.
 
 When an incident does occur, it is important to report it promptly. To report a
-possible violation, [open an issue](https://github.com/LiveLaughLizard/MAGE/issues/new)
+possible violation, [open an issue](https://github.com/SummonMage/MAGE/issues/new)
 titled "Code of Conduct: private contact requested". **Don't put any details of the
 incident in the issue.** A maintainer will reply there to arrange a private way to
 talk, and will close or hide the issue once that's done. If the issue is about a

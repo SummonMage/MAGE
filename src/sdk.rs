@@ -296,18 +296,23 @@ impl Engine {
             todos: Default::default(),
             http: self.http.clone(),
             allow: Some(self.allow.clone()),
+            #[cfg(feature = "mcp")]
             mcp: crate::mcp::McpHub::new(Default::default(), self.http.clone()),
+            #[cfg(feature = "mcp")]
             mcp_on_demand: Some(false),
             sandbox: None,
             live_mode: None,
             loaded: Default::default(),
             checkpoint: Default::default(),
+            #[cfg(feature = "lsp")]
             lsp: false,
+            #[cfg(feature = "lsp")]
             lsp_wait: Duration::ZERO,
             session_id: String::new(),
             memory: false,
             review: false,
             format: Default::default(),
+            #[cfg(feature = "browser")]
             browser: Default::default(),
             web: Default::default(),
             config: Default::default(),

@@ -430,6 +430,12 @@ Measured with the evals in `~/workspace/think` (111 personal-notes tasks; `evals
 
 ## The window (needs a person clicking)
 
+- [ ] **Custom desktop builds**: Build with `cargo build --no-default-features`, then
+  launch the app and check that the voice and visualizer settings, terminal panes,
+  MCP commands, and `/loop` are absent. Repeat with one feature enabled at a time
+  to check that only its controls return. Open a saved GLB from a transcript with
+  `model-preview` off and verify the external link still works on your platform.
+
 - **Native folder browser.** With fresh data, click **change…** and choose a
   folder. Reopen the list, click **Add directory…**, and choose another folder.
   Verify both choices persist after a restart. Xvfb had no desktop portal.
@@ -664,6 +670,10 @@ Measured with the evals in `~/workspace/think` (111 personal-notes tasks; `evals
   in GitHub Actions.
 
 ## Checked
+
+- 2026-12-21: **Minimal desktop smoke test** (Linux Xvfb, GPUI debug build).
+  With only `yolo` enabled, the real window opened and delivered a queued
+  message on the next mock tool result.
 
 - 2026-12-21: **Interleaved reasoning** (Linux Xvfb, GPUI debug build).
   A loopback chat-completions server sent thoughts between `The runtime` and

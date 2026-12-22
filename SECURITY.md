@@ -22,7 +22,7 @@ discussions.**
 
 Report them privately through GitHub instead: go to this repository's
 **Security** tab and choose **Report a vulnerability**
-(https://github.com/LiveLaughLizard/MAGE/security/advisories/new). Only you and the
+(https://github.com/SummonMage/MAGE/security/advisories/new). Only you and the
 maintainers can see the report.
 
 Useful things to include:

@@ -66,10 +66,12 @@ enum Mode {
         port: u16,
         tls: Option<(PathBuf, PathBuf)>,
     },
+    #[cfg(feature = "schedule")]
     Schedule {
         common: Common,
         args: Vec<String>,
     },
+    #[cfg(feature = "mcp")]
     Mcp {
         common: Common,
         args: Vec<String>,
@@ -105,6 +107,7 @@ enum Mode {
         common: Common,
         args: Vec<String>,
     },
+    #[cfg(feature = "self-update")]
     Update {
         check: bool,
     },
@@ -191,7 +194,9 @@ fn build_cli(mode: Arc<Mutex<Option<Mode>>>) -> flag_rs::Command {
     let kanban_mode = mode.clone();
     #[cfg(feature = "web-ui")]
     let serve_mode = mode.clone();
+    #[cfg(feature = "schedule")]
     let schedule_mode = mode.clone();
+    #[cfg(feature = "mcp")]
     let mcp_mode = mode.clone();
     let hooks_mode = mode.clone();
     let extensions_mode = mode.clone();
@@ -200,6 +205,7 @@ fn build_cli(mode: Arc<Mutex<Option<Mode>>>) -> flag_rs::Command {
     let import_mode = mode.clone();
     let batch_mode = mode.clone();
     let move_mode = mode.clone();
+    #[cfg(feature = "self-update")]
     let update_mode = mode.clone();
     let usage_mode = mode.clone();
     let doctor_mode = mode.clone();
@@ -398,6 +404,7 @@ fn build_cli(mode: Arc<Mutex<Option<Mode>>>) -> flag_rs::Command {
                     Ok(())
                 })
                 .build(),
+            #[cfg(feature = "mcp")]
             CommandBuilder::new("mcp")
                 .short("List MCP servers and what they offer; `mage mcp login|logout <server>` for OAuth")
                 .run(move |ctx| {
@@ -411,6 +418,7 @@ fn build_cli(mode: Arc<Mutex<Option<Mode>>>) -> flag_rs::Command {
                     Ok(())
                 })
                 .build(),
+            #[cfg(feature = "self-update")]
             CommandBuilder::new("update")
                 .short("Update mage from GitHub Releases (signed); `mage update check` only looks")
                 .run(move |ctx| {
@@ -506,7 +514,11 @@ fn build_cli(mode: Arc<Mutex<Option<Mode>>>) -> flag_rs::Command {
                 })
                 .build(),
             CommandBuilder::new("extensions")
-                .short("Popular skill packs and MCP servers: `mage extensions install|update|remove <id>`")
+                .short(if cfg!(feature = "mcp") {
+                    "Popular skill packs and MCP servers: `mage extensions install|update|remove <id>`"
+                } else {
+                    "Popular skill packs and plugins: `mage extensions install|update|remove <id>`"
+                })
                 .run(move |ctx| {
                     set(
                         &extensions_mode,
@@ -519,7 +531,11 @@ fn build_cli(mode: Arc<Mutex<Option<Mode>>>) -> flag_rs::Command {
                 })
                 .build(),
             CommandBuilder::new("doctor")
-                .short("Check providers, the sandbox, tools, language servers and MCP servers")
+                .short(if cfg!(feature = "mcp") {
+                    "Check providers, the sandbox, tools, language servers and MCP servers"
+                } else {
+                    "Check providers, the sandbox, tools and language servers"
+                })
                 .run(move |ctx| {
                     set(&doctor_mode, Mode::Doctor { common: common(ctx)? });
                     Ok(())
@@ -573,6 +589,7 @@ fn build_cli(mode: Arc<Mutex<Option<Mode>>>) -> flag_rs::Command {
                     Ok(())
                 })
                 .build(),
+            #[cfg(feature = "schedule")]
             CommandBuilder::new("schedule")
                 .short("Scheduled prompts (run while mage is open): `mage schedule add \"daily at 09:00\" \"<prompt>\"`, `list`, `remove <id>`, `run <id>`")
                 .run(move |ctx| {
@@ -1001,6 +1018,7 @@ fn dispatch(mode: Mode, cli: &flag_rs::Command) -> anyhow::Result<i32> {
             }
             Ok(0)
         }
+        #[cfg(feature = "mcp")]
         Mode::Mcp { common, args } => {
             let (workspace, _) = load_workspace(&common)?;
             match (args.first().map(String::as_str), args.get(1)) {
@@ -1094,13 +1112,10 @@ fn dispatch(mode: Mode, cli: &flag_rs::Command) -> anyhow::Result<i32> {
             Ok(0)
         }
         Mode::Plugin { args } => Ok(plugin_command(&args)),
+        #[cfg(feature = "self-update")]
         Mode::Update { check } => {
-            if !cfg!(feature = "cloud") {
-                eprintln!("This air-gapped build doesn't update itself.");
-                return Ok(1);
-            }
             let http = workspace::http_client()?;
-            match runtime::block_on(update::run(&http, check)) {
+            match runtime::block_on(crate::update::run(&http, check)) {
                 Ok(message) => {
                     println!("{message}");
                     Ok(0)
@@ -1246,6 +1261,7 @@ fn dispatch(mode: Mode, cli: &flag_rs::Command) -> anyhow::Result<i32> {
             }
             Ok(0)
         }
+        #[cfg(feature = "schedule")]
         Mode::Schedule { common, args } => {
             let (workspace, _) = load_workspace(&common)?;
             let root = context::project_root(&workspace.cwd);
@@ -1524,7 +1540,12 @@ fn plugin_command(args: &[String]) -> i32 {
             let mut message = plugins::commit_install(pending, approved)?;
             if runs_code && !approved {
                 message.push_str(&format!(
-                    " Its hooks and MCP servers stay off until you run `mage plugin trust {key}`."
+                    " Its {components} stay off until you run `mage plugin trust {key}`.",
+                    components = if cfg!(feature = "mcp") {
+                        "hooks and MCP servers"
+                    } else {
+                        "hooks"
+                    }
                 ));
             }
             Ok(message)
@@ -1537,7 +1558,14 @@ fn plugin_command(args: &[String]) -> i32 {
             if review.runs_code() {
                 format!("Approved these for {spec}:\n{}", review.describe())
             } else {
-                format!("{spec} runs no hooks or MCP servers.")
+                format!(
+                    "{spec} runs no {components}.",
+                    components = if cfg!(feature = "mcp") {
+                        "hooks or MCP servers"
+                    } else {
+                        "hooks"
+                    }
+                )
             }
         }),
         _ => Err(anyhow::anyhow!(
@@ -1557,6 +1585,7 @@ fn plugin_command(args: &[String]) -> i32 {
 }
 
 /// Opens `url` in the default browser, from the command line.
+#[cfg(any(feature = "cloud", feature = "mcp"))]
 fn open_in_browser(url: &str) {
     let mut command = if cfg!(windows) {
         let mut command = crate::procs::command("cmd");

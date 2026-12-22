@@ -8,6 +8,7 @@
 //! (`browser_attach = "http://127.0.0.1:9222"`). Opening a page goes through the same
 //! permission rules as `webfetch`.
 
+use crate::tools::BrowserSettings;
 use futures::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
@@ -145,15 +146,8 @@ fn find_browser(configured: Option<&str>) -> Option<PathBuf> {
     .find(|p| p.is_file())
 }
 
-/// Where the browser lives: started headless by mage, or one to attach to.
-#[derive(Clone, Debug, Default)]
-pub struct Settings {
-    pub path: Option<String>,
-    pub attach: Option<String>,
-}
-
 /// Starts (or attaches to) the browser and opens a page to control.
-async fn connect(settings: &Settings) -> anyhow::Result<Cdp> {
+async fn connect(settings: &BrowserSettings) -> anyhow::Result<Cdp> {
     let (ws_url, child) = match &settings.attach {
         Some(base) => {
             let version: Value =
@@ -474,7 +468,7 @@ pub fn local_url(url: &str) -> bool {
 
 pub async fn run(
     input: &Value,
-    settings: &Settings,
+    settings: &BrowserSettings,
 ) -> anyhow::Result<(String, Vec<(String, String)>)> {
     let action = input["action"].as_str().unwrap_or_default();
     let mut guard = browser().lock().await;
@@ -734,7 +728,7 @@ mod tests {
 
     #[tokio::test]
     async fn fills_a_form_and_reads_the_result() {
-        let settings = Settings::default();
+        let settings = BrowserSettings::default();
         if find_browser(None).is_none() {
             eprintln!("no Chrome-family browser here; skipping");
             return;

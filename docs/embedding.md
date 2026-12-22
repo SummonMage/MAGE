@@ -20,7 +20,9 @@ MODEL_URL=http://127.0.0.1:8080/v1 MODEL_NAME=my-model \
 ```
 
 Set `MODEL_API_KEY` if needed. Add `--features cloud` for remote HTTPS
-endpoints. `Provider::Anthropic` selects the Messages API instead of Chat
+endpoints. Optional tools like `mcp`, `execute`, `documents`, `lsp` and
+`code-index` must also be enabled explicitly in the dependency's feature list.
+`Provider::Anthropic` selects the Messages API instead of Chat
 Completions. Supply a versioned base URL, not the full request URL. The SDK
 does not select credentials or tools from a desktop profile.
 

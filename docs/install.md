@@ -2,7 +2,7 @@
 
 ## Install
 
-**Release downloads.** Each [release](https://github.com/LiveLaughLizard/mage/releases)
+**Release downloads.** Each [release](https://github.com/SummonMage/MAGE/releases)
 has a Linux archive for every build type (see [Build types](#build-types)) on x86_64 and
 aarch64:
 
@@ -47,8 +47,8 @@ The binary needs the usual desktop libraries: Wayland or X11 (`libxkbcommon`), V
 **Nix:**
 
 ```sh
-nix run github:LiveLaughLizard/mage
-nix profile install github:LiveLaughLizard/mage
+nix run github:SummonMage/MAGE
+nix profile install github:SummonMage/MAGE
 ```
 
 `nix run` tries MAGE without installing it; `nix profile install` installs it. From a
@@ -112,20 +112,22 @@ compiled out entirely: no code, endpoints or hostnames for them are in the binar
 | Build | Command | Contains |
 |---|---|---|
 | Full (default) | `cargo build --release` or `just build` | All providers |
-| No Chinese services | `cargo build --release --no-default-features --features cloud,intl,yolo,languages,kanban,local-voice,visualizer` or `just build-no-china` | Everything except Qwen, Kimi, Z.ai (models and web search), MiniMax and DeepSeek |
-| US services only | `cargo build --release --no-default-features --features cloud,yolo,languages,kanban,local-voice,visualizer` or `just build-us` | As above, and without services based elsewhere (Mistral) |
-| Air-gapped | `cargo build --release --no-default-features --features yolo,languages,kanban,local-voice,visualizer` or `just build-airgap` | Only Ollama, LM Studio and self-hosted OpenAI- or Anthropic-compatible servers you configure; no `webfetch` tool |
+| No Chinese services | `just build-no-china` | No Qwen, Kimi, Z.ai (models or web search), MiniMax or DeepSeek |
+| US services only | `just build-us` | As above, and no Mistral |
+| Air-gapped | `just build-airgap` | Ollama, LM Studio and configured OpenAI- or Anthropic-compatible servers; no web tools, browser or updater |
 | Strict | `just build-strict` | All providers, no YOLO mode, sandbox always on |
+| Minimal desktop | `cargo build --release --no-default-features` | Desktop, CLI, local providers, and core coding and session tools |
 
-The features are `cloud` (hosted providers and `webfetch`), `china` (the Chinese
-model clouds and Z.ai's web search; it requires `cloud`), `intl` (services based outside
-the USA and China: Mistral; it requires `cloud`), `yolo` (YOLO mode), `force-sandbox`,
-`languages` (the tree-sitter grammars), `kanban`, `web-ui`, `voice`, `local-voice` and
-`visualizer`. `mage providers` and the home screen show which
+The provider features are `cloud` (hosted providers and `webfetch`), `china` (Chinese
+model clouds), and `intl` (Mistral). `china` and `intl` require `cloud`; Z.ai web
+search also requires `mcp`. Other build switches include `yolo` (YOLO mode), `force-sandbox`, and
+`languages` (tree-sitter grammars for highlighting and indexing).
+`mage providers` and the home screen show which
 build is running. An air-gapped build never reaches out on its own: no web tools,
 browser, update check, or plugin and extension downloads (install those from a local
 copy). It still uses whatever you configure (a provider's `base_url`, an MCP server's
-`url`, an HTTP hook), so point those only at servers inside your network.
+`url`, an HTTP hook), so point those only at servers inside your network. A custom build
+can opt back into the browser with `browser`; don't enable it for an offline build.
 
 **Leaving out the voice or the visualizer.** Each build type above can drop them by
 leaving their features off the list:
@@ -141,7 +143,33 @@ leaving their features off the list:
   Visualizer).
 
 For example, the full build without either:
-`cargo build --release --no-default-features --features cloud,china,intl,yolo,languages,web-ui,kanban`.
+`cargo build --release --no-default-features --features cloud,china,intl,yolo,languages,web-ui,kanban,desktop-extras,browser`.
+
+**Choosing other integrations.** Start with `--no-default-features`, then add
+only the features you want:
+
+| Feature | What it adds |
+|---|---|
+| `assist` | Screen observation and reviewed desktop actions, separate from `voice` |
+| `browser` | Chrome DevTools browser tool |
+| `code-index` | Project symbol indexing and lookup; add `languages` for the bundled grammars |
+| `desktop-tool` | Optional desktop-control tool; does not enable Assist |
+| `documents` | PDF and Office readers; text, image and notebook reading still work without it |
+| `execute` | JavaScript orchestration tool and QuickJS; the shell tool is separate |
+| `kanban` | Task board |
+| `lsp` | Language-server tools and diagnostics |
+| `mcp` | MCP servers, resources and apps |
+| `media-generation` | Image and video generation tools with `cloud`; attachments still work without them |
+| `model-preview` | Interactive inline GLB preview; saved files can still be opened externally |
+| `schedule` | Scheduled prompts and `/loop` |
+| `self-update` | Updater for standard release profiles |
+| `terminal` | Embedded terminal panes; the shell tool is unaffected |
+| `web-ui` | Local browser UI |
+
+`desktop-extras` enables `code-index`, `desktop-tool`, `documents`, `execute`, `lsp`,
+`mcp`, `media-generation`, `model-preview`, `schedule`, and `terminal`.
+List the individual flags instead if you want only some of them. Custom builds
+should be rebuilt from source to keep their feature selection on upgrade.
 
 The Chinese providers switch region (international or China mainland, plus Z.ai's
 Coding Plan) with buttons in the Providers dialog. A key only works in the region

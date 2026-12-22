@@ -106,6 +106,7 @@ pub struct Config {
     pub cache_warm_minutes: Option<u64>,
     /// Offer MCP tools through a search instead of all at once: `true`, `false`, or
     /// unset for when there are more than 30 of them.
+    #[cfg(feature = "mcp")]
     pub mcp_on_demand: Option<bool>,
     /// Serve the web UI while the window is open (Settings can turn it on too), on
     /// `web_ui_port` (default 7420), on this machine only.
@@ -128,8 +129,8 @@ pub struct Config {
     #[cfg(feature = "voice")]
     /// Talking to mage (`[voice]`, from the user's own config only).
     pub voice: crate::voice::Settings,
-    /// The `desktop` tool (`[desktop]`, from the user's own config only).
-    pub desktop: crate::desktop_control::Settings,
+    /// Desktop tool and Assist settings (`[desktop]`, from the user's own config only).
+    pub desktop: DesktopSettings,
     /// Models the `mixture` tool asks (`[mixture] models`, `aggregator`).
     pub mixture: crate::mixture::Settings,
     /// Servers that run the same model, which agents are spread across (`[pool]`).
@@ -158,10 +159,20 @@ pub struct Config {
     /// Commands run at points in a turn, in Claude Code's format (`[[hooks.PreToolUse]]`).
     pub hooks: crate::hooks::HooksConfig,
     /// MCP servers, keyed by name: `command` + `args` (stdio) or `url` (HTTP).
+    #[cfg(feature = "mcp")]
     pub mcp: BTreeMap<String, crate::mcp::McpServerConfig>,
     /// Provider settings, keyed by provider id. Ids that match a built-in provider
     /// override its fields; new ids add providers.
     pub provider: BTreeMap<String, ProviderConfig>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct DesktopSettings {
+    pub enabled: bool,
+    pub backend: Option<String>,
+    pub ui_language: Option<String>,
+    pub language: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -339,6 +350,7 @@ impl Config {
                 .map_err(|e| anyhow::anyhow!("{}: {e}", policy.display()))?;
             config.overlay(layer);
         }
+        #[cfg(feature = "mcp")]
         if crate::org::get().disables("mcp") {
             config.mcp.clear();
         }
@@ -364,6 +376,7 @@ impl Config {
         self.instructions.extend(layer.instructions);
         self.skills.extend(layer.skills);
         self.disabled_providers.extend(layer.disabled_providers);
+        #[cfg(feature = "mcp")]
         self.mcp.extend(layer.mcp);
         self.models.extend(layer.models);
         if layer.compact_at.is_some() {
@@ -497,6 +510,7 @@ impl Config {
         if layer.web_ui_port.is_some() {
             self.web_ui_port = layer.web_ui_port;
         }
+        #[cfg(feature = "mcp")]
         if layer.mcp_on_demand.is_some() {
             self.mcp_on_demand = layer.mcp_on_demand;
         }
@@ -809,6 +823,7 @@ pub fn forget_provider(id: &str) -> anyhow::Result<()> {
 
 /// OAuth credentials for an MCP server (by URL), as rmcp's JSON, from the
 /// credentials file's `[mcp_oauth]` table.
+#[cfg(feature = "mcp")]
 pub fn load_mcp_oauth(path: &Path, url: &str) -> Option<String> {
     let text = std::fs::read_to_string(path).ok()?;
     let doc = text.parse::<toml_edit::DocumentMut>().ok()?;
@@ -839,6 +854,7 @@ pub fn save_private_value(path: &Path, key: &str, value: Option<&str>) -> anyhow
     write_private(path, &doc.to_string())
 }
 
+#[cfg(feature = "mcp")]
 pub fn save_mcp_oauth(path: &Path, url: &str, json: Option<&str>) -> anyhow::Result<()> {
     let mut doc = read_doc(path)?;
     if !doc.contains_key("mcp_oauth") {
@@ -879,6 +895,7 @@ pub fn set_user_value(table: &str, key: &str, value: toml_edit::Value) -> anyhow
 
 /// Adds `[mcp.<name>]` to the user's own config file: a hosted server (`url`) or a
 /// local command.
+#[cfg(feature = "mcp")]
 pub fn set_user_mcp(name: &str, url: Option<&str>, command: &[&str]) -> anyhow::Result<PathBuf> {
     let path = global_dir()
         .ok_or_else(|| anyhow::anyhow!("no config folder"))?
@@ -909,6 +926,7 @@ pub fn set_user_mcp(name: &str, url: Option<&str>, command: &[&str]) -> anyhow::
 }
 
 /// Removes `[mcp.<name>]` from the user's own config file.
+#[cfg(feature = "mcp")]
 pub fn remove_user_mcp(name: &str) -> anyhow::Result<PathBuf> {
     let path = global_dir()
         .ok_or_else(|| anyhow::anyhow!("no config folder"))?
@@ -997,6 +1015,47 @@ pub fn add_permission_rule(cwd: &Path, list: &str, rule: &str) -> anyhow::Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mcp_config_is_accepted_in_every_build() {
+        let config: Config = toml::from_str(
+            r#"
+            update_check = false
+            mcp_on_demand = true
+
+            [mcp.docs]
+            url = "https://example.com/mcp"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(config.update_check, Some(false));
+        #[cfg(feature = "mcp")]
+        {
+            assert_eq!(config.mcp_on_demand, Some(true));
+            assert_eq!(
+                config.mcp["docs"].url.as_deref(),
+                Some("https://example.com/mcp")
+            );
+        }
+    }
+
+    #[test]
+    fn desktop_and_update_settings_are_always_read() {
+        let config: Config = toml::from_str(
+            "update_check = false\n\
+             [desktop]\n\
+             enabled = true\n\
+             backend = 'assist'\n\
+             ui_language = 'zh-TW'\n\
+             language = 'ko'",
+        )
+        .unwrap();
+        assert_eq!(config.update_check, Some(false));
+        assert!(config.desktop.enabled);
+        assert_eq!(config.desktop.backend.as_deref(), Some("assist"));
+        assert_eq!(config.desktop.ui_language.as_deref(), Some("zh-TW"));
+        assert_eq!(config.desktop.language.as_deref(), Some("ko"));
+    }
 
     #[test]
     fn save_load_and_forget_provider() {

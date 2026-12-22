@@ -83,8 +83,11 @@ pub struct HookCommand {
     /// `prompt`: what the model judges the event by.
     pub prompt: Option<String>,
     /// `mcp_tool`: the server and tool to call (the event goes in `arguments.input`).
+    #[cfg(feature = "mcp")]
     pub server: Option<String>,
+    #[cfg(feature = "mcp")]
     pub tool: Option<String>,
+    #[cfg(feature = "mcp")]
     pub arguments: Option<Value>,
 }
 
@@ -117,6 +120,7 @@ enum Action {
         headers: BTreeMap<String, String>,
     },
     Prompt(String),
+    #[cfg(feature = "mcp")]
     McpTool {
         server: String,
         tool: String,
@@ -130,6 +134,7 @@ impl Action {
             Action::Command(c) => short(c),
             Action::Http { url, .. } => format!("POST {url}"),
             Action::Prompt(p) => format!("prompt: {}", short(p)),
+            #[cfg(feature = "mcp")]
             Action::McpTool { server, tool, .. } => format!("{server}/{tool}"),
         }
     }
@@ -196,6 +201,7 @@ pub type Judge = std::sync::Arc<
 #[derive(Clone, Default)]
 pub struct Services {
     pub judge: Option<Judge>,
+    #[cfg(feature = "mcp")]
     pub mcp: Option<std::sync::Arc<crate::mcp::McpHub>>,
 }
 
@@ -443,6 +449,7 @@ fn action_of(h: &HookCommand) -> Option<Action> {
             headers: h.headers.clone(),
         }),
         "prompt" => Some(Action::Prompt(h.prompt.clone().filter(|p| !p.is_empty())?)),
+        #[cfg(feature = "mcp")]
         "mcp_tool" => Some(Action::McpTool {
             server: h.server.clone()?,
             tool: h.tool.clone()?,
@@ -536,6 +543,7 @@ async fn execute(
                 (0, String::new(), String::new())
             })
         }
+        #[cfg(feature = "mcp")]
         Action::McpTool {
             server,
             tool,

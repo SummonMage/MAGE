@@ -64,7 +64,14 @@ const SECTIONS: &[(&str, &str)] = &[
     ("Sandbox", "Where shell commands run"),
     #[cfg(feature = "assist")]
     ("Assist", "Interface and local command languages"),
-    ("Extensions", "Skills, plugins, MCP servers"),
+    (
+        "Extensions",
+        if cfg!(feature = "mcp") {
+            "Skills, plugins, MCP servers"
+        } else {
+            "Skills, plugins"
+        },
+    ),
     ("Project", "This project's files and memory"),
     #[cfg(feature = "voice")]
     ("Voice", "Talking and listening"),
@@ -326,7 +333,8 @@ impl MageView {
                 control: Control::Choices(choices(anim.setting_key())),
             }));
         }
-        if cfg!(feature = "cloud") {
+        #[cfg(feature = "self-update")]
+        if crate::update::available_for_build() {
             rows.push(Row {
                 key: "update_check",
                 section: "Appearance",
@@ -577,6 +585,7 @@ impl MageView {
             control: Control::Switch(self.voice.assistant.is_some()),
         });
         rows.extend([
+            #[cfg(feature = "mcp")]
             Row {
                 key: "mcp",
                 section: "Extensions",
@@ -588,7 +597,11 @@ impl MageView {
                 key: "extensions",
                 section: "Extensions",
                 title: "Extensions and plugins",
-                help: "Install, update and remove skill packs, plugins and MCP servers from marketplaces.",
+                help: if cfg!(feature = "mcp") {
+                    "Install, update and remove skill packs, plugins and MCP servers from marketplaces."
+                } else {
+                    "Install, update and remove skill packs and plugins from marketplaces."
+                },
                 control: Control::Button("Browse…"),
             },
             Row {

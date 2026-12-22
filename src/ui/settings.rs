@@ -517,6 +517,7 @@ impl MageView {
                 }
             }
             // On unless turned off; off also hides a button already showing.
+            #[cfg(feature = "self-update")]
             "update_check" => {
                 let on = self.ws.config.update_check == Some(false);
                 self.ws.config.update_check = Some(on);

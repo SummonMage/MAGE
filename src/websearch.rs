@@ -11,13 +11,13 @@
 // Air-gapped builds keep the settings type but have no tool to use the rest.
 #![cfg_attr(not(feature = "cloud"), allow(dead_code))]
 
-#[cfg(feature = "china")]
+#[cfg(all(feature = "china", feature = "mcp"))]
 use std::collections::BTreeMap;
-#[cfg(feature = "china")]
+#[cfg(all(feature = "china", feature = "mcp"))]
 use std::sync::Arc;
 
 use serde_json::Value;
-#[cfg(feature = "china")]
+#[cfg(all(feature = "china", feature = "mcp"))]
 use serde_json::json;
 
 #[derive(Clone, Debug, Default)]
@@ -26,14 +26,14 @@ pub struct Settings {
     pub mode: String,
     pub searxng_url: Option<String>,
     /// A Z.ai key, for its search (builds with `china` only).
-    #[cfg_attr(not(feature = "china"), allow(dead_code))]
+    #[cfg(all(feature = "china", feature = "mcp"))]
     pub zai_key: Option<String>,
 }
 
 impl Settings {
     pub fn from_config(config: &crate::config::Config) -> Settings {
         // Z.ai's search is a Chinese service: only in builds with `china`.
-        #[cfg(feature = "china")]
+        #[cfg(all(feature = "china", feature = "mcp"))]
         let zai_key = {
             let zai = crate::providers::registry::provider_config(config, "zai");
             zai.api_key
@@ -45,11 +45,10 @@ impl Settings {
                         .find_map(|name| std::env::var(name).ok().filter(|v| !v.trim().is_empty()))
                 })
         };
-        #[cfg(not(feature = "china"))]
-        let zai_key = None;
         Settings {
             mode: config.web_search.clone().unwrap_or_else(|| "auto".into()),
             searxng_url: config.searxng_url.clone(),
+            #[cfg(all(feature = "china", feature = "mcp"))]
             zai_key,
         }
     }
@@ -76,7 +75,7 @@ pub async fn search(
     };
     anyhow::ensure!(mode != "off", "web search is off (web_search = \"off\")");
     let mut errors = Vec::new();
-    #[cfg(feature = "china")]
+    #[cfg(all(feature = "china", feature = "mcp"))]
     if matches!(mode, "auto" | "zai")
         && let Some(key) = &settings.zai_key
     {
@@ -91,6 +90,10 @@ pub async fn search(
     #[cfg(not(feature = "china"))]
     if mode == "zai" {
         anyhow::bail!("this build has no Z.ai web search (it's built without `china`)");
+    }
+    #[cfg(all(feature = "china", not(feature = "mcp")))]
+    if mode == "zai" {
+        anyhow::bail!("this build has no Z.ai web search (it's built without `mcp`)");
     }
     if matches!(mode, "auto" | "searxng")
         && let Some(url) = &settings.searxng_url
@@ -135,12 +138,12 @@ pub fn format(query: &str, hits: &[Hit], backend: &str) -> String {
 
 // --------------------------------------------------------------------- Z.ai
 
-#[cfg(feature = "china")]
+#[cfg(all(feature = "china", feature = "mcp"))]
 /// One MCP connection to Z.ai's search server, reused across searches.
 static ZAI: std::sync::Mutex<Option<(String, Arc<crate::mcp::McpHub>)>> =
     std::sync::Mutex::new(None);
 
-#[cfg(feature = "china")]
+#[cfg(all(feature = "china", feature = "mcp"))]
 async fn zai(key: &str, query: &str, http: &reqwest::Client) -> anyhow::Result<Vec<Hit>> {
     let hub = {
         let mut slot = ZAI.lock().unwrap_or_else(|e| e.into_inner());
@@ -178,7 +181,7 @@ async fn zai(key: &str, query: &str, http: &reqwest::Client) -> anyhow::Result<V
 }
 
 /// The tool answers with a JSON array of results, sometimes as a JSON string of it.
-#[cfg(feature = "china")]
+#[cfg(all(feature = "china", feature = "mcp"))]
 fn parse_zai(text: &str) -> anyhow::Result<Vec<Hit>> {
     let mut value: Value = serde_json::from_str(text.trim())?;
     if let Value::String(inner) = &value {
@@ -349,7 +352,7 @@ mod tests {
         assert_eq!(hits[0].snippet, "The Rust team is happy & proud.");
     }
 
-    #[cfg(feature = "china")]
+    #[cfg(all(feature = "china", feature = "mcp"))]
     #[test]
     fn parses_zai_answers_even_double_encoded() {
         let inner = r#"[{"title":"Rust 1.100","link":"https://releases.rs/docs/1.100.0","content":"Released on: 12 November"}]"#;

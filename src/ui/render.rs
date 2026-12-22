@@ -56,6 +56,20 @@ pub(super) fn spinner(id: impl Into<gpui::ElementId>, color: Hsla) -> AnyElement
 
 pub use crate::usage::thousands;
 
+pub(super) fn open_glb(path: &std::path::Path, id: impl Into<gpui::ElementId>) -> impl IntoElement {
+    let url = reqwest::Url::from_file_path(path).ok();
+    div()
+        .id(id)
+        .cursor_pointer()
+        .text_color(theme::secondary())
+        .on_click(move |_, _, cx| {
+            if let Some(url) = &url {
+                cx.open_url(url.as_str());
+            }
+        })
+        .child("Open GLB ↗")
+}
+
 fn tool_icon(name: &str) -> &'static str {
     match name {
         "read" | "list" | "skill" => "→",
@@ -505,6 +519,24 @@ impl MageView {
                     .on_click(cx.listener(|this, _, window, cx| this.toggle_assist(window, cx))),
             );
         }
+        let right = div()
+            .flex_none()
+            .flex()
+            .flex_row()
+            .gap(px(18.))
+            .child(
+                key("tab", "agents").on_click(cx.listener(|this, _, _, cx| this.cycle_agent(cx))),
+            )
+            .child(
+                key("ctrl+,", "settings").on_click(
+                    cx.listener(|this, _, window, cx| this.open_settings_page(window, cx)),
+                ),
+            );
+        #[cfg(feature = "terminal")]
+        let right = right.child(
+            key("ctrl+~", "terminal")
+                .on_click(cx.listener(|this, _, window, cx| this.toggle_terminal(window, cx))),
+        );
         column = column.child(
             div()
                 .flex()
@@ -522,23 +554,7 @@ impl MageView {
                         .justify_end()
                         .child(self.render_location(cx)),
                 )
-                .child(
-                    div()
-                        .flex_none()
-                        .flex()
-                        .flex_row()
-                        .gap(px(18.))
-                        .child(
-                            key("tab", "agents")
-                                .on_click(cx.listener(|this, _, _, cx| this.cycle_agent(cx))),
-                        )
-                        .child(key("ctrl+,", "settings").on_click(
-                            cx.listener(|this, _, window, cx| this.open_settings_page(window, cx)),
-                        ))
-                        .child(key("ctrl+~", "terminal").on_click(
-                            cx.listener(|this, _, window, cx| this.toggle_terminal(window, cx)),
-                        )),
-                ),
+                .child(right),
         );
         let _ = window;
         column.into_any_element()
@@ -576,6 +592,7 @@ impl MageView {
             self.ws.skills.len(),
             if self.ws.skills.len() == 1 { "" } else { "s" }
         ));
+        #[cfg(feature = "mcp")]
         if let Some((label, color)) = self.mcp_summary() {
             status = status.child(
                 div()
@@ -807,7 +824,7 @@ impl MageView {
                         .child(status.clone()),
                 );
             }
-            // Generated images, under their call; a click opens one full size.
+            // Show generated media under its tool call.
             if meta.kind == DisplayKind::Media
                 && !running
                 && !failed
@@ -826,11 +843,22 @@ impl MageView {
                         .extension()
                         .is_some_and(|ext| ext.eq_ignore_ascii_case("glb"))
                     {
-                        gallery = gallery.child(super::model_preview::Preview {
-                            path,
-                            entry: index,
-                            slot: n,
-                        });
+                        #[cfg(feature = "model-preview")]
+                        {
+                            gallery = gallery.child(super::model_preview::Preview {
+                                path,
+                                entry: index,
+                                slot: n,
+                            });
+                        }
+                        #[cfg(not(feature = "model-preview"))]
+                        {
+                            gallery = gallery.child(
+                                div()
+                                    .text_size(theme::SMALL_SIZE)
+                                    .child(open_glb(&path, ("open-model", index * 8 + n))),
+                            );
+                        }
                         continue;
                     }
                     if matches!(
@@ -1785,8 +1813,8 @@ impl MageView {
         }
 
         // Language servers this project uses: running, idle, failed, or one click to install.
-        let servers = crate::lsp::relevant(&self.ws.root);
-        if !servers.is_empty() && self.ws.config.lsp.unwrap_or(true) {
+        #[cfg(feature = "lsp")]
+        if self.ws.config.lsp.unwrap_or(true) && !crate::lsp::relevant(&self.ws.root).is_empty() {
             let hub = crate::lsp::Hub::for_project(&self.ws.cwd, None);
             let mut list = div()
                 .flex()
@@ -1863,7 +1891,9 @@ impl MageView {
                 }),
         );
 
+        #[cfg(feature = "mcp")]
         let servers = self.ws.mcp.snapshot();
+        #[cfg(feature = "mcp")]
         if !servers.is_empty() {
             let mut list = div()
                 .flex()
@@ -2052,12 +2082,6 @@ impl Render for MageView {
             .on_action(cx.listener(|this, _: &CopyLast, _, cx| this.copy_last(cx)))
             .on_action(cx.listener(|this, _: &super::OpenEditor, _, cx| this.open_editor(cx)))
             .on_action(cx.listener(|this, _: &super::StashPrompt, _, cx| this.stash_prompt("", cx)))
-            .on_action(cx.listener(|this, _: &super::ToggleTerminal, window, cx| {
-                this.toggle_terminal(window, cx)
-            }))
-            .on_action(cx.listener(|this, _: &super::NewTerminalTab, window, cx| {
-                this.new_terminal_tab(window, cx)
-            }))
             .on_action(cx.listener(|this, _: &PageUp, _, cx| this.scroll_by(1., cx)))
             .on_action(cx.listener(|this, _: &PageDown, _, cx| this.scroll_by(-1., cx)))
             .on_action(cx.listener(|this, _: &ScrollTop, _, cx| this.scroll_by(1_000., cx)))
@@ -2084,6 +2108,16 @@ impl Render for MageView {
                 cx.listener(|this, _: &CloseTabArmed, window, cx| this.close_tab_armed(window, cx)),
             )
             .child(self.render_title_bar(window, cx));
+        #[cfg(feature = "terminal")]
+        {
+            root = root
+                .on_action(cx.listener(|this, _: &super::ToggleTerminal, window, cx| {
+                    this.toggle_terminal(window, cx)
+                }))
+                .on_action(cx.listener(|this, _: &super::NewTerminalTab, window, cx| {
+                    this.new_terminal_tab(window, cx)
+                }));
+        }
         #[cfg(feature = "assist")]
         if *assist::ENABLED {
             root = root.on_action(cx.listener(|this, _: &assist::ToggleAssist, window, cx| {
@@ -2106,24 +2140,30 @@ impl Render for MageView {
         }
         // Below the title bar: the conversation, and the sidebar beside it (or the kanban),
         // with the left bar when it's on, and the terminal pane on the side it's docked to.
+        #[cfg(feature = "terminal")]
+        use crate::state::TerminalDock as Dock;
+        #[cfg(feature = "terminal")]
         let terminal = self
             .terminals
             .get(self.active_terminal)
             .cloned()
             .filter(|_| self.terminal_open)
             .map(|t| (t.read(cx).dock, t));
-        let docked = |side: crate::state::TerminalDock| {
+        #[cfg(feature = "terminal")]
+        let docked = |side: Dock| {
             terminal
                 .as_ref()
                 .filter(|(dock, _)| *dock == side)
                 .map(|(_, t)| t.clone())
         };
-        use crate::state::TerminalDock as Dock;
         let mut body = div().flex_1().min_h_0().flex().flex_row();
         if self.kanban_bar() {
             body = body.child(self.render_app_bar(cx));
         }
-        body = body.children(docked(Dock::Left));
+        #[cfg(feature = "terminal")]
+        {
+            body = body.children(docked(Dock::Left));
+        }
         #[cfg(feature = "kanban")]
         let kanban = self.showing_kanban.then(|| self.kanban.clone()).flatten();
         #[cfg(not(feature = "kanban"))]
@@ -2146,7 +2186,10 @@ impl Render for MageView {
                 }
             }
         }
-        body = body.children(docked(Dock::Right));
+        #[cfg(feature = "terminal")]
+        {
+            body = body.children(docked(Dock::Right));
+        }
         #[cfg(feature = "assist")]
         if self.assist_recording {
             root = root.child(
@@ -2158,10 +2201,15 @@ impl Render for MageView {
                     .child("RECORDING · Desktop Assist · Stop with mage assist stop"),
             );
         }
-        root = root
-            .children(docked(Dock::Top))
-            .child(body)
-            .children(docked(Dock::Bottom));
+        #[cfg(feature = "terminal")]
+        {
+            root = root.children(docked(Dock::Top));
+        }
+        root = root.child(body);
+        #[cfg(feature = "terminal")]
+        {
+            root = root.children(docked(Dock::Bottom));
+        }
 
         if let Some((picker, _)) = &self.picker {
             root = root.child(
@@ -2362,6 +2410,7 @@ impl MageView {
 
 impl MageView {
     /// "2 MCP" with a color: green when all are up, amber while connecting, red if any failed.
+    #[cfg(feature = "mcp")]
     fn mcp_summary(&self) -> Option<(String, Hsla)> {
         let servers = self.ws.mcp.snapshot();
         if servers.is_empty() {
@@ -2527,10 +2576,14 @@ impl MageView {
     /// The goal (and loop) this tab is working on, above the prompt.
     fn render_goal(&self) -> Option<AnyElement> {
         let goal = self.goals.get(&self.tab_id);
+        #[cfg(feature = "schedule")]
         let looping = self.loops.get(&self.tab_id);
+        #[cfg(feature = "schedule")]
         if goal.is_none() && looping.is_none() {
             return None;
         }
+        #[cfg(not(feature = "schedule"))]
+        goal?;
         let mut row = div()
             .flex()
             .flex_col()
@@ -2546,6 +2599,7 @@ impl MageView {
                 if goal.paused { " (paused)" } else { "" }
             ));
         }
+        #[cfg(feature = "schedule")]
         if let Some((every, prompt, _)) = looping {
             row = row.child(format!(
                 "\u{21bb} Every {}: {prompt} \u{b7} /loop stop",
@@ -2748,6 +2802,7 @@ impl MageView {
                 ("Write this file?", lines)
             }
             "review_batch" => ("Make these changes?", Vec::new()),
+            #[cfg(feature = "mcp")]
             tool if tool.starts_with("mcp__") => (
                 "Use this MCP tool?",
                 vec![

@@ -195,24 +195,28 @@ pub fn run(workspace: &mut Workspace, selection: &Selection) -> i32 {
         ),
     }
 
-    let root = crate::context::project_root(&workspace.cwd);
-    let servers = crate::lsp::relevant(&root);
-    if !servers.is_empty() {
-        println!("\nLanguage servers");
-        for spec in servers {
-            match crate::policy::which(spec.command[0]) {
-                Some(path) => r.ok(spec.name, path.display().to_string()),
-                None => r.warn(
-                    spec.name,
-                    match spec.install {
-                        Some(command) => format!("not installed: {command}"),
-                        None => "not installed".into(),
-                    },
-                ),
+    #[cfg(feature = "lsp")]
+    {
+        let root = crate::context::project_root(&workspace.cwd);
+        let servers = crate::lsp::relevant(&root);
+        if !servers.is_empty() {
+            println!("\nLanguage servers");
+            for spec in servers {
+                match crate::policy::which(spec.command[0]) {
+                    Some(path) => r.ok(spec.name, path.display().to_string()),
+                    None => r.warn(
+                        spec.name,
+                        match spec.install {
+                            Some(command) => format!("not installed: {command}"),
+                            None => "not installed".into(),
+                        },
+                    ),
+                }
             }
         }
     }
 
+    #[cfg(feature = "mcp")]
     if !workspace.mcp.is_empty() {
         println!("\nMCP servers");
         crate::runtime::block_on(workspace.mcp.connect_all());
