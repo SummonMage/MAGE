@@ -1,0 +1,58 @@
+name: Copy the signed v0.6.0 release
+
+on:
+  push:
+    branches: [release-copy-v0.6.0]
+
+jobs:
+  copy:
+    if: github.repository == 'SummonMage/MAGE'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SOURCE: LiveLaughLizard/MAGE
+      DESTINATION: SummonMage/MAGE
+      TAG: v0.6.0
+    steps:
+      - name: Verify the tags and download the original release
+        shell: bash
+        run: |
+          set -euo pipefail
+          for repo in "$SOURCE" "$DESTINATION"; do
+            revision=$(gh api "repos/$repo/git/ref/tags/$TAG" --jq .object.sha)
+            test "$revision" = 96f9882accbb7d343ba97c3306cbb845079de702
+          done
+          mkdir dist
+          gh api "repos/$SOURCE/releases/tags/$TAG" > release.json
+          jq -e '.draft == false and .prerelease == false and (.assets | length > 0)' release.json
+          jq -er '.assets[] | select(.digest | test("^sha256:[0-9a-f]{64}$")) | select(.name | test("^[a-zA-Z0-9_.-]+$")) | "\(.digest | ltrimstr("sha256:"))  \(.name)"' release.json > assets.sha256
+          test "$(wc -l < assets.sha256)" = "$(jq '.assets | length' release.json)"
+          gh release download "$TAG" --repo "$SOURCE" --dir dist
+          (cd dist && sha256sum --strict --check ../assets.sha256)
+          jq -r .body release.json > release-notes.md
+
+      - name: Verify the original signature and publish unchanged assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends minisign
+          minisign -Vm dist/SHA256SUMS -x dist/SHA256SUMS.minisig -P 'RWSB2eYkIqYziyN/g52gBI5oDby9+F9PLP3jTQFlPsGzWlnrtoDgae+Z'
+          (cd dist && sha256sum --strict --check SHA256SUMS)
+          gh release create "$TAG" dist/* --repo "$DESTINATION" --verify-tag --title "$(jq -r .name release.json)" --notes-file release-notes.md
+
+      - name: Verify the published assets and stop the duplicate rebuild
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh api "repos/$DESTINATION/releases/tags/$TAG" > published.json
+          for path in release.json published.json; do
+            jq -er '.assets | sort_by(.name) | .[] | [.name, .digest, .size] | @tsv' "$path" > "$path.assets"
+          done
+          diff -u release.json.assets published.json.assets
+          if [[ $(gh run view 50946660172 --repo "$DESTINATION" --json status --jq .status) != completed ]]; then
+            gh run cancel 50946660172 --repo "$DESTINATION"
+          fi
