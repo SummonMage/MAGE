@@ -48,6 +48,9 @@ Scroll through the list or drag the scrollbar. **Back** or **Esc** returns
 to the conversation. Single calls still appear inline. Each file in an inline
 patch has its path above its changes. Click the patch to expand a long preview.
 
+Click a Markdown link in the conversation to open a website or a local file in its
+default app. Relative file paths are resolved from the workspace directory.
+
 The window hides routine notices about background updates, request estimates
 and trimming old results, including when you reopen a session. Open `/usage`
 to check token totals. Errors and hard budget stops stay visible.
@@ -169,6 +172,9 @@ running) and goes back to the prompt.
   shift-click to extend). **ctrl-shift-c** copies it; **ctrl-shift-v** or
   **shift-insert** pastes (cmd-c and cmd-v on macOS). On Linux, selecting also fills
   the middle-click clipboard, and the middle button pastes it.
+  With the terminal open, **ctrl-shift-c** (or **cmd-c** on macOS) copies from
+  the pane under the pointer, regardless of keyboard focus. **ctrl-c** over
+  selected chat text copies it; in the focused terminal it still interrupts the shell.
 
 ### Keybindings
 

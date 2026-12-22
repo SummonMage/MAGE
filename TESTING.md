@@ -430,6 +430,11 @@ Measured with the evals in `~/workspace/think` (111 personal-notes tasks; `evals
 
 ## The window (needs a person clicking)
 
+- [ ] **Chat links and pane-directed copy on the desktop.** Click an HTTPS
+  link and confirm it opens in the default browser. On macOS and Windows,
+  click a workspace-relative file link and test copying selections from
+  both panes by changing the pointer position without changing focus.
+
 - [ ] **Custom desktop builds**: Build with `cargo build --no-default-features`, then
   launch the app and check that the voice and visualizer settings, terminal panes,
   MCP commands, and `/loop` are absent. Repeat with one feature enabled at a time
@@ -670,6 +675,14 @@ Measured with the evals in `~/workspace/think` (111 personal-notes tasks; `evals
   in GitHub Actions.
 
 ## Checked
+
+- 2026-12-21: **Chat links and split-pane copying** (Linux Xvfb, GPUI debug
+  build and loopback mock provider). Clicking the center-cube link passed the
+  resolved README path to the desktop opener; dragging across it did not
+  open it. With the terminal open, moving the pointer between selected chat
+  and terminal text changed what Ctrl+Shift+C copied without a focus change.
+  Ctrl+C also copied the selected chat text. Browser launch and native macOS
+  and Windows behavior were not checked.
 
 - 2026-12-21: **Minimal desktop smoke test** (Linux Xvfb, GPUI debug build).
   With only `yolo` enabled, the real window opened and delivered a queued

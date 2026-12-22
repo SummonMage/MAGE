@@ -8,7 +8,7 @@ use gpui::{
     App, Bounds, CursorStyle, DispatchPhase, Element, ElementId, GlobalElementId, Hitbox,
     HitboxBehavior, InspectorElementId, IntoElement, LayoutId, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, Pixels, SharedString, StyledText, TextLayout, Window, fill,
-    point,
+    point, px,
 };
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -39,6 +39,7 @@ struct State {
     anchor: Option<Point>,
     head: Option<Point>,
     dragging: bool,
+    pressed_link: Option<(Key, usize, gpui::Point<Pixels>)>,
 }
 
 impl State {
@@ -160,6 +161,7 @@ impl TextSelection {
                 gap,
             },
             selection: self.clone(),
+            links: Rc::default(),
         }
     }
 
@@ -174,6 +176,14 @@ pub struct SelectableText {
     styled: StyledText,
     piece: Piece,
     selection: TextSelection,
+    links: Rc<Vec<(Range<usize>, String)>>,
+}
+
+impl SelectableText {
+    pub(super) fn with_links(mut self, links: Vec<(Range<usize>, String)>) -> Self {
+        self.links = Rc::new(links);
+        self
+    }
 }
 
 impl IntoElement for SelectableText {
@@ -239,13 +249,21 @@ impl Element for SelectableText {
         if let Some(range) = selected {
             paint_highlight(&layout, bounds, range, window);
         }
-        window.set_cursor_style(CursorStyle::IBeam, hitbox);
+        let over_link = hitbox.is_hovered(window)
+            && link_index(&self.links, &layout, window.mouse_position()).is_some();
+        let cursor = if over_link {
+            CursorStyle::PointingHand
+        } else {
+            CursorStyle::IBeam
+        };
+        window.set_cursor_style(cursor, hitbox);
         self.styled
             .paint(None, inspector_id, bounds, state, &mut (), window, cx);
 
         let (key, text) = (self.key, self.piece.text.clone());
         let (selection, down_layout, down_hitbox) =
             (self.selection.clone(), layout.clone(), hitbox.clone());
+        let links = self.links.clone();
         window.on_mouse_event(move |event: &MouseDownEvent, phase, window, _| {
             if phase != DispatchPhase::Bubble
                 || event.button != MouseButton::Left
@@ -261,6 +279,12 @@ impl Element for SelectableText {
                 caret_at(&down_layout, &text, event.position)
             };
             let mut state = selection.0.borrow_mut();
+            state.pressed_link = if event.click_count == 1 && !event.modifiers.shift {
+                link_index(&links, &down_layout, event.position)
+                    .map(|index| (key, index, event.position))
+            } else {
+                None
+            };
             match event.click_count {
                 1 => {
                     if !(event.modifiers.shift && state.anchor.is_some()) {
@@ -284,17 +308,37 @@ impl Element for SelectableText {
             window.refresh();
         });
 
-        let (selection, move_layout) = (self.selection.clone(), layout);
+        let (selection, move_layout, links, move_hitbox) = (
+            self.selection.clone(),
+            layout.clone(),
+            self.links.clone(),
+            hitbox.clone(),
+        );
         let text = self.piece.text.clone();
         window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, _| {
-            if phase != DispatchPhase::Bubble
-                || event.pressed_button != Some(MouseButton::Left)
-                || event.position.y < bounds.top()
-                || event.position.y >= bounds.bottom()
+            if phase != DispatchPhase::Bubble {
+                return;
+            }
+            if !links.is_empty()
+                && (move_hitbox.is_hovered(window)
+                    && link_index(&links, &move_layout, event.position).is_some())
+                    != over_link
             {
+                window.refresh();
+            }
+            if event.pressed_button != Some(MouseButton::Left) {
                 return;
             }
             let mut state = selection.0.borrow_mut();
+            if state
+                .pressed_link
+                .is_some_and(|(owner, _, start)| owner == key && moved(start, event.position))
+            {
+                state.pressed_link = None;
+            }
+            if event.position.y < bounds.top() || event.position.y >= bounds.bottom() {
+                return;
+            }
             if !state.dragging {
                 return;
             }
@@ -305,12 +349,37 @@ impl Element for SelectableText {
             }
         });
 
-        let selection = self.selection.clone();
-        window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
+        let (selection, links, up_hitbox) =
+            (self.selection.clone(), self.links.clone(), hitbox.clone());
+        window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
             if phase != DispatchPhase::Bubble || event.button != MouseButton::Left {
                 return;
             }
-            let finished = std::mem::take(&mut selection.0.borrow_mut().dragging);
+            let mut state = selection.0.borrow_mut();
+            let finished = std::mem::take(&mut state.dragging);
+            let clicked = if state.pressed_link.is_some_and(|(owner, _, _)| owner == key) {
+                state.pressed_link.take()
+            } else {
+                None
+            };
+            drop(state);
+            if let Some((_, index, start)) = clicked
+                && !moved(start, event.position)
+                && up_hitbox.is_hovered(window)
+                && link_index(&links, &layout, event.position) == Some(index)
+            {
+                let url = &links[index].1;
+                if url.starts_with("file:") {
+                    if let Some(path) = reqwest::Url::parse(url)
+                        .ok()
+                        .and_then(|url| url.to_file_path().ok())
+                    {
+                        cx.open_with_system(&path);
+                    }
+                } else {
+                    cx.open_url(url);
+                }
+            }
             // As in other X11 and Wayland apps, selecting also fills the middle-click clipboard.
             if finished && let Some(text) = selection.text() {
                 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
@@ -320,6 +389,22 @@ impl Element for SelectableText {
             }
         });
     }
+}
+
+fn moved(start: gpui::Point<Pixels>, end: gpui::Point<Pixels>) -> bool {
+    (start.x - end.x).abs() > px(3.) || (start.y - end.y).abs() > px(3.)
+}
+
+fn link_index(
+    links: &[(Range<usize>, String)],
+    layout: &TextLayout,
+    position: gpui::Point<Pixels>,
+) -> Option<usize> {
+    if links.is_empty() {
+        return None;
+    }
+    let at = layout.index_for_position(position).ok()?;
+    links.iter().position(|(range, _)| range.contains(&at))
 }
 
 /// The byte offset of the character under `at` (or the nearest, outside the text).

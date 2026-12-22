@@ -291,10 +291,14 @@ impl TerminalPane {
     }
 
     /// Puts the selected text on the clipboard (nothing selected: nothing happens).
-    fn copy(&self, cx: &mut Context<Self>) {
+    pub(super) fn copy(&self, cx: &mut Context<Self>) {
         if let Some(text) = self.selected_text() {
             cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
         }
+    }
+
+    pub(super) fn contains_pointer(&self, window: &Window) -> bool {
+        self.bounds.get().contains(&window.mouse_position())
     }
 
     fn selected_text(&self) -> Option<String> {

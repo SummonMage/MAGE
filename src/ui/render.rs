@@ -1133,6 +1133,7 @@ impl MageView {
                     theme::md_text(),
                     &self.text_selection,
                     index,
+                    Some(&self.ws.cwd),
                 ))
                 .into_any_element(),
             Entry::Thinking { text, done } => {
@@ -1192,6 +1193,7 @@ impl MageView {
                                 theme::muted(),
                                 &self.text_selection,
                                 index,
+                                Some(&self.ws.cwd),
                             )),
                     );
                 }

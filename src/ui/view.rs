@@ -463,6 +463,8 @@ pub struct MageView {
     /// Saves the window size shortly after resizing stops (dropping it cancels).
     resize_save: Option<gpui::Task<()>>,
     _bounds_subscription: Subscription,
+    #[cfg(feature = "terminal")]
+    _pointer_copy_subscription: Subscription,
     _subscription: Subscription,
 }
 
@@ -517,6 +519,18 @@ impl MageView {
         let bounds_subscription = cx.observe_window_bounds(window, |this, window, cx| {
             this.on_window_resized(window, cx)
         });
+        #[cfg(feature = "terminal")]
+        let pointer_copy_subscription = {
+            let view = cx.entity().downgrade();
+            let window_handle = window.window_handle();
+            cx.intercept_keystrokes(move |event, window, cx| {
+                if window.window_handle() == window_handle {
+                    let _ = view.update(cx, |view, cx| {
+                        view.copy_at_pointer(&event.keystroke, window, cx);
+                    });
+                }
+            })
+        };
         let mut view = Self {
             tabs_key: format!("tabs:{}", ws.root.display()),
             ws,
@@ -623,6 +637,8 @@ impl MageView {
             next_tab_id: 2,
             resize_save: None,
             _bounds_subscription: bounds_subscription,
+            #[cfg(feature = "terminal")]
+            _pointer_copy_subscription: pointer_copy_subscription,
             _subscription: subscription,
         };
         view.discover_models(cx);
@@ -2518,6 +2534,41 @@ impl MageView {
         cx.write_to_clipboard(ClipboardItem::new_string(text));
         self.show_toast("Copied the selected text", false, cx);
         true
+    }
+
+    #[cfg(feature = "terminal")]
+    fn copy_at_pointer(&mut self, key: &gpui::Keystroke, window: &Window, cx: &mut Context<Self>) {
+        if !self.terminal_open || key.key != "c" {
+            return;
+        }
+        let modifiers = key.modifiers;
+        let control =
+            modifiers.control && !modifiers.alt && !modifiers.platform && !modifiers.function;
+        let command = cfg!(target_os = "macos")
+            && modifiers.platform
+            && !modifiers.control
+            && !modifiers.alt
+            && !modifiers.shift
+            && !modifiers.function;
+        if !control && !command {
+            return;
+        }
+        let Some(terminal) = self.terminals.get(self.active_terminal) else {
+            return;
+        };
+        let terminal_focused = terminal.focus_handle(cx).is_focused(window);
+        if terminal.read(cx).contains_pointer(window) {
+            // An unshifted Ctrl+C still interrupts the shell rather than copying.
+            if modifiers.shift || command {
+                terminal.update(cx, |pane, cx| pane.copy(cx));
+                cx.stop_propagation();
+            } else if !terminal_focused && self.text_selection.text().is_some() {
+                cx.stop_propagation();
+            }
+        } else if self.copy_selection(cx) || ((modifiers.shift || command) && terminal_focused) {
+            // Don't fall back to a stale terminal selection over the chat.
+            cx.stop_propagation();
+        }
     }
 
     pub(super) fn show_usage(&mut self, cx: &mut Context<Self>) {
