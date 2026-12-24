@@ -324,6 +324,9 @@ a loopback learning review. Keep the scripted tasks fixed when comparing version
 
 - [ ] **`/goal` with a real judge**: the verdicts (done, next instruction, blocked) on a
   real task, in the window. `/loop` over a real interval. Both checked with the mock.
+- [ ] **Continuous `/goal` with a live model**: use a small goal budget on a task with
+  several independent steps; check that later passes build on earlier work and that
+  an actual blocker gets reported instead of retried.
 
 - [ ] **`execute` with a real model**: whether models write useful scripts unprompted,
   and an approval asked from inside a script (the card should appear mid-script).
@@ -676,6 +679,10 @@ Measured with the evals in `~/workspace/think` (111 personal-notes tasks; `evals
 
 ## Checked
 
+- 2026-12-24: **Continuous `/goal` controls** (Linux Xvfb, GPUI debug build
+  and loopback mock provider). `bash tests/continuous-goal-window.sh` checks
+  checkpoint continuation without a judge, the pass cap, a blocker and
+  resume, pause and stop during a pass, and switching away and back.
 - 2026-12-21: **Chat links and split-pane copying** (Linux Xvfb, GPUI debug
   build and loopback mock provider). Clicking the center-cube link passed the
   resolved README path to the desktop opener; dragging across it did not

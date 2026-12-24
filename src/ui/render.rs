@@ -2594,7 +2594,12 @@ impl MageView {
             .text_color(theme::text_soft());
         if let Some(goal) = goal {
             row = row.child(format!(
-                "\u{25ce} Goal: {} \u{b7} turn {} of {}{} \u{b7} /goal pause, /goal clear",
+                "\u{25ce} {}: {} \u{b7} turn {} of {}{} \u{b7} /goal pause, /goal stop",
+                if goal.continuous {
+                    "Continuous goal"
+                } else {
+                    "Goal"
+                },
                 goal.objective,
                 goal.turns,
                 goal.max_turns,

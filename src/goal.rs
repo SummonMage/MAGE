@@ -1,7 +1,8 @@
 //! Goal mode: `/goal <objective>` (or `mage run --goal`) keeps the agent working until
 //! the objective is met. After each turn a judge (the provider's small model, as for
 //! titles) reads the objective and the latest turn and says whether it's done; if not,
-//! its instruction starts the next turn. A turn cap keeps it from running forever.
+//! its instruction starts the next turn. Desktop continuous goals skip the judge
+//! and treat each final answer as a checkpoint. Both modes have a turn cap.
 
 use crate::agent::TurnConfig;
 use crate::providers::{ChatRequest, Effort, Message, Part, Role};
@@ -13,6 +14,7 @@ pub const DEFAULT_MAX_TURNS: u32 = 10;
 #[derive(Clone, Debug, PartialEq)]
 pub struct Goal {
     pub objective: String,
+    pub continuous: bool,
     /// Turns taken so far.
     pub turns: u32,
     pub max_turns: u32,
@@ -24,6 +26,7 @@ impl Goal {
     pub fn new(objective: &str, max_turns: Option<u32>) -> Goal {
         Goal {
             objective: objective.trim().to_owned(),
+            continuous: false,
             turns: 0,
             max_turns: max_turns.unwrap_or(DEFAULT_MAX_TURNS).max(1),
             paused: false,
@@ -32,12 +35,62 @@ impl Goal {
 
     /// The first prompt for it.
     pub fn first_prompt(&self) -> String {
+        if self.continuous {
+            return self.continuous_prompt();
+        }
         format!(
             "Your goal: {}\n\nWork toward it until it's fully done and checked (run the tests or \
              whatever shows it works). When it's done, say so plainly.",
             self.objective
         )
     }
+
+    fn continuous_prompt(&self) -> String {
+        format!(
+            "Your continuous goal: {}\n\nTreat your final answer as a checkpoint, not the end \
+             of the job. Use tools to make and verify meaningful progress on this pass, then \
+             report what you checked and what to try next. On subsequent passes, build on the \
+             previous checkpoint and try a new useful step rather than repeating completed \
+             work. MAGE will start the next pass automatically. If you cannot make further \
+             useful progress without the user, end your checkpoint with a standalone line \
+             `GOAL_BLOCKED: <specific decision, access, or information needed>`. Do not use \
+             that marker merely because one approach failed.",
+            self.objective
+        )
+    }
+
+    pub fn pause_after_checkpoint(
+        &mut self,
+        history: &[Message],
+        interrupted: bool,
+        failed: bool,
+    ) -> Option<String> {
+        let reason = if interrupted {
+            "the pass was interrupted".into()
+        } else if failed {
+            "the pass failed; see the error above".into()
+        } else {
+            checkpoint_blocker(history)?
+        };
+        self.paused = true;
+        Some(format!(
+            "Continuous goal paused: {reason}. Use /goal resume to continue."
+        ))
+    }
+}
+
+/// A continuous checkpoint can pause the loop without a separate judge request.
+pub fn checkpoint_blocker(history: &[Message]) -> Option<String> {
+    let message = history.last().filter(|m| m.role == Role::Assistant)?;
+    let text = message.text();
+    let reason = text
+        .trim_end()
+        .lines()
+        .last()?
+        .trim()
+        .strip_prefix("GOAL_BLOCKED:")?
+        .trim();
+    (!reason.is_empty()).then(|| reason.to_owned())
 }
 
 /// What the judge decided.
@@ -189,6 +242,46 @@ pub async fn judge(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn continuous_checkpoints_only_pause_on_a_final_blocker_or_failed_pass() {
+        let mut goal = Goal::new("Improve the benchmark", Some(3));
+        goal.continuous = true;
+        assert!(goal.first_prompt().contains("GOAL_BLOCKED:"));
+        let reply = |text: &str| Message {
+            role: Role::Assistant,
+            parts: vec![Part::Text { text: text.into() }],
+        };
+        for text in [
+            "First improvement measured. Next: try batching.",
+            "GOAL_BLOCKED: one idea failed\nI'll try a different approach.",
+            "GOAL_BLOCKED: ",
+        ] {
+            assert!(
+                goal.pause_after_checkpoint(&[reply(text)], false, false)
+                    .is_none()
+            );
+            assert!(!goal.paused);
+        }
+        let history = [reply("Checkpoint.\nGOAL_BLOCKED: need a fixture\n")];
+        assert!(
+            goal.pause_after_checkpoint(&history, false, false)
+                .unwrap()
+                .contains("need a fixture")
+        );
+        assert!(goal.paused);
+        assert!(checkpoint_blocker(&[history[0].clone(), Message::user_text("Go on")]).is_none());
+        assert!(
+            goal.pause_after_checkpoint(&[], true, false)
+                .unwrap()
+                .contains("interrupted")
+        );
+        assert!(
+            goal.pause_after_checkpoint(&[], false, true)
+                .unwrap()
+                .contains("failed")
+        );
+    }
 
     #[test]
     fn verdicts_from_replies() {

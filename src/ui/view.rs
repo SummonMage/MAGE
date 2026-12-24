@@ -24,6 +24,7 @@ use tokio::sync::{mpsc, watch};
 
 pub(super) struct Running {
     budget: crate::providers::budget::InputBudget,
+    failed: bool,
     pub cancel: watch::Sender<bool>,
     pub started: Instant,
     /// When the model last sent anything; a long gap shows a "working" row.
@@ -44,6 +45,7 @@ pub(super) struct Running {
 impl Running {
     fn observe(&mut self, event: &AgentEvent) {
         self.last_event = Instant::now();
+        self.failed |= matches!(event, AgentEvent::Error(_));
         self.compacting = matches!(event, AgentEvent::Compacting).then_some(self.last_event);
         match event {
             AgentEvent::ToolRunning { id } | AgentEvent::ToolCall { id, .. } => {
@@ -148,7 +150,7 @@ pub(super) const COMMANDS: &[(&str, &str, &[&str])] = &[
     ),
     (
         "goal",
-        "Goal: keep working until an objective is met: /goal <objective>, /goal pause|resume|clear",
+        "Goal: /goal <objective> or /goal continuous <objective>; /goal pause|resume|stop|clear",
         &[],
     ),
     #[cfg(feature = "schedule")]
@@ -1508,6 +1510,7 @@ impl MageView {
             return;
         }
         self.tool_page = None;
+        self.goals.remove(&self.tab_id);
         self.session = Session::new(&self.ws.cwd);
         *self.todos.lock().unwrap() = Vec::new();
         self.expanded.clear();
@@ -1643,6 +1646,7 @@ impl MageView {
         crate::runtime::spawn(agent::run_turn(config, history, tools, events_tx, cancel));
         self.running = Some(Running {
             budget,
+            failed: false,
             cancel: cancel_tx,
             asides,
             next_step,
@@ -1711,6 +1715,7 @@ impl MageView {
         }
         if let AgentEvent::Done { interrupted, .. } = event {
             let budget = self.running.as_ref().map(|r| r.budget.clone());
+            let failed = self.running.as_ref().is_some_and(|r| r.failed);
             // Notes the turn ended before reading go first in the queue.
             if let Some(running) = self.running.take() {
                 self.queued.splice(0..0, running.unread());
@@ -1731,7 +1736,16 @@ impl MageView {
             if let Some(goal) = self.goals.get_mut(&self.tab_id)
                 && !goal.paused
             {
-                if interrupted {
+                if goal.continuous {
+                    if let Some(text) =
+                        goal.pause_after_checkpoint(&self.session.messages, interrupted, failed)
+                    {
+                        self.session.entries.push(Entry::Notice { text });
+                        let _ = self.session.save();
+                    } else if self.queued.is_empty() {
+                        self.continue_goal(budget, cx);
+                    }
+                } else if interrupted {
                     goal.paused = true;
                     self.session.entries.push(Entry::Notice {
                         text: "Goal paused by the interrupt: /goal resume to go on.".into(),
@@ -2290,13 +2304,20 @@ impl MageView {
             "" => {
                 let text = match self.goals.get(&tab) {
                     Some(goal) => format!(
-                        "Goal: {} (turn {} of {}{})",
+                        "{}: {} (turn {} of {}{})",
+                        if goal.continuous {
+                            "Continuous goal"
+                        } else {
+                            "Goal"
+                        },
                         goal.objective,
                         goal.turns,
                         goal.max_turns,
                         if goal.paused { ", paused" } else { "" }
                     ),
-                    None => "No goal. Set one: /goal <objective>".into(),
+                    None => {
+                        "No goal. Use /goal <objective> or /goal continuous <objective>.".into()
+                    }
                 };
                 self.show_toast(text, false, cx);
             }
@@ -2310,12 +2331,22 @@ impl MageView {
                 if let Some(goal) = self.goals.get_mut(&tab) {
                     goal.paused = false;
                     if self.running.is_none() {
-                        self.judge_goal(None, cx);
+                        if goal.continuous {
+                            self.continue_goal(None, cx);
+                        } else {
+                            self.judge_goal(None, cx);
+                        }
                     }
                 }
             }
             "clear" | "stop" => {
-                if self.goals.remove(&tab).is_some() {
+                if let Some(goal) = self.goals.remove(&tab) {
+                    if args.trim() == "stop"
+                        && goal.continuous
+                        && let Some(running) = &self.running
+                    {
+                        let _ = running.cancel.send(true);
+                    }
                     self.show_toast("Goal cleared.", false, cx);
                 }
             }
@@ -2324,11 +2355,74 @@ impl MageView {
                     self.show_toast("Wait for the reply to finish first.", true, cx);
                     return;
                 }
+                let (command, rest) = objective
+                    .split_once(char::is_whitespace)
+                    .unwrap_or((objective, ""));
+                let continuous = command == "continuous";
+                let objective = if continuous { rest.trim() } else { objective };
+                if objective.is_empty() {
+                    self.show_toast("Use /goal continuous <objective>.", false, cx);
+                    return;
+                }
                 let mut goal = crate::goal::Goal::new(objective, self.ws.config.goal_max_turns);
+                goal.continuous = continuous;
+                if continuous {
+                    self.goals.insert(tab, goal);
+                    self.continue_goal(None, cx);
+                    return;
+                }
                 goal.turns = 1;
                 let prompt = goal.first_prompt();
                 self.goals.insert(tab, goal);
                 self.start_turn(prompt, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn continue_goal(
+        &mut self,
+        budget: Option<crate::providers::budget::InputBudget>,
+        cx: &mut Context<Self>,
+    ) {
+        let tab = self.tab_id;
+        let Some(goal) = self.goals.get_mut(&tab) else {
+            return;
+        };
+        if !goal.continuous || goal.paused || self.running.is_some() || !self.queued.is_empty() {
+            return;
+        }
+        if goal.turns >= goal.max_turns {
+            let turns = goal.turns;
+            self.goals.remove(&tab);
+            self.session.entries.push(Entry::Notice {
+                text: format!("Continuous goal stopped at its budget of {turns} passes."),
+            });
+            let _ = self.session.save();
+        } else {
+            let prompt = goal.first_prompt();
+            // Later passes must not consume the user's unsent draft context.
+            let draft_context = (goal.turns > 0).then(|| {
+                (
+                    std::mem::take(&mut self.attachments),
+                    std::mem::take(&mut self.shell_context),
+                )
+            });
+            self.start_with_budget(prompt, budget, cx);
+            if let Some((attachments, shell_context)) = draft_context {
+                self.attachments = attachments;
+                self.shell_context = shell_context;
+            }
+            if let Some(goal) = self.goals.get_mut(&tab) {
+                if self.running.is_some() {
+                    goal.turns += 1;
+                } else {
+                    goal.paused = true;
+                    self.session.entries.push(Entry::Notice {
+                        text: "Continuous goal paused: the next pass could not start.".into(),
+                    });
+                    let _ = self.session.save();
+                }
             }
         }
         cx.notify();
@@ -2381,7 +2475,7 @@ impl MageView {
         let Some(goal) = self.goals.get_mut(&tab) else {
             return;
         };
-        if goal.paused {
+        if goal.paused || goal.continuous {
             return;
         }
         let notice = match verdict {
@@ -3573,6 +3667,7 @@ pub(super) struct TabState {
     pub draft: String,
     /// Messages waiting for the running turn to end.
     pub queued: Vec<FollowUp>,
+    continuous_budget: Option<crate::providers::budget::InputBudget>,
 }
 
 impl MageView {
@@ -3595,6 +3690,7 @@ impl MageView {
             esc_armed: self.esc_armed.take(),
             draft,
             queued: std::mem::take(&mut self.queued),
+            continuous_budget: None,
         }
     }
 
@@ -3634,6 +3730,9 @@ impl MageView {
         self.input.update(cx, |input, cx| input.set_text(draft, cx));
         // A turn that ended while the tab was in the background left these waiting.
         self.send_queued(cx);
+        if let Some(budget) = tab.continuous_budget {
+            self.continue_goal(Some(budget), cx);
+        }
         cx.notify();
     }
 
@@ -3651,12 +3750,14 @@ impl MageView {
             esc_armed: None,
             draft: String::new(),
             queued: Vec::new(),
+            continuous_budget: None,
         }
     }
 
     /// Replaces the active tab's conversation with one read from the store.
     pub(super) fn show_session(&mut self, session: Session) {
         self.tool_page = None;
+        self.goals.remove(&self.tab_id);
         ModelChoice::resume(&session, &self.selection, &self.ws.registry)
             .activate(&mut self.selection, &self.ws.registry);
         *self.todos.lock().unwrap() = session.todos.clone();
@@ -3755,6 +3856,7 @@ impl MageView {
     /// Closes a tab, stopping its turn if one is running. The last tab is replaced
     /// by an empty one rather than closed.
     pub(super) fn close_tab(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        self.goals.remove(&id);
         if id != self.tab_id {
             if let Some(tab) = self.background.remove(&id) {
                 crate::background::kill_session(&tab.session.id);
@@ -3843,9 +3945,20 @@ impl MageView {
         if let Some(running) = state.running.as_mut() {
             running.observe(&event);
         }
-        if let AgentEvent::Done { .. } = event {
+        if let AgentEvent::Done { interrupted, .. } = event {
             if let Some(running) = state.running.take() {
                 state.queued.splice(0..0, running.unread());
+                if let Some(goal) = self.goals.get_mut(&tab).filter(|goal| goal.continuous) {
+                    if let Some(text) = goal.pause_after_checkpoint(
+                        &state.session.messages,
+                        interrupted,
+                        running.failed,
+                    ) {
+                        state.session.entries.push(Entry::Notice { text });
+                    } else if !goal.paused {
+                        state.continuous_budget = Some(running.budget);
+                    }
+                }
             }
             crate::recovery::clear(&state.session.id);
             state.esc_armed = None;

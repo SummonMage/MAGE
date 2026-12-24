@@ -87,6 +87,15 @@ unblock it, the goal pauses. It stops after 10 turns (`goal_max_turns`, also in 
 goal shows above the prompt; `/goal pause`, `/goal resume`, `/goal clear`. Headless:
 `mage run --goal "<objective>"`.
 
+**`/goal continuous <objective>`** is the desktop mode for open-ended work. Each final
+answer is a checkpoint, and MAGE starts the next pass without a separate judge request.
+It pauses if the model reports a specific blocker on a final `GOAL_BLOCKED:` line, or
+if a pass fails or is interrupted. If you switch tabs, the current pass can finish;
+the next pass waits until you return. `/goal pause` prevents the next pass,
+`/goal resume` continues, and `/goal stop` ends the goal and cancels the active pass.
+The same `goal_max_turns` setting caps automatic passes (10 by default); this is not
+a time or token estimate. Set it before starting the goal.
+
 **`/loop <interval> <prompt>`** sends a prompt now and again every interval (`10m`,
 `1h30m`) while MAGE is open and the tab is idle; `/loop stop` ends it.
 
