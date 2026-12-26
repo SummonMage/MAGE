@@ -522,6 +522,54 @@ Repeat while changing focus, pressing Escape, switching tabs and moving the poin
 receives input. Run with no API keys, no microphone, networking blocked and no automation utilities
 on `PATH`. This proves the most important boundary before model, audio or video work starts.
 
+### Acceptance checks, 2026-12-26
+
+These checks cover individual cases on Linux x86_64. No milestone is closed by this run.
+
+- **Follow-up verification:** `just check` passed 960 tests and `just check-assist`
+  passed 271 with `MAGE_TEST_FFMPEG=1`. The combined-feature `assist::` filter
+  passed 243 tests. These runs overlap; do not add the totals. The 12 opt-in
+  cases in the Assist matrix ran separately, including legacy geometry and
+  Moonshine frame offsets. The upstream Node comparison used `dc0c17b3a07a`.
+- **M3–M4, M6:** `tests/assist-upstream.cjs` compared 500 action previews, 44 refusals
+  and 159 number choices. `tests/assist-workflow.cjs`
+  compared save, list, preview, malformed requests and secret redaction with OpenSky's
+  `workflow()`, including polite list requests. The Rust workflow filter passed
+  11 tests. Prefixed period keys already worked. Chinese follow-ups now require
+  the full scroll phrase, a supported locale and a recent scroll on the same
+  target. The isolated GTK run covered reviewed effects, explicit window switches,
+  refusal after focus changes, and 16 one-shot and line-mode exit cases. This is not an
+  exhaustive action or import compatibility suite.
+- **M4:** Xvfb verified visible X11 number badges, empty input shape, stable focus and
+  removal on hide. The trained OCR fixture located a whole line and an individual word,
+  and rejected a word repeated within one line. Other marks, real multilingual screens,
+  occlusion and physical mixed-DPI displays remain open.
+- **M5:** Mock Chat Completions, Responses and Gemini turns exercised cached input,
+  text-only follow-ups and Stop. The GTK fixture checked screenshot masks, ignored
+  Enter, and changes in controls and focus. Rust tests covered inconsistent usage and
+  budget limits. No live provider or embedded planner was tested.
+- **M7–M9:** A private Sway compositor, disposable GTK and GPUI windows, PipeWire format
+  and source-loss tests, kernel linear DMA buffers and two one-minute observation runs
+  passed. `tests/assist-pipewire.sh <unit-binary> --record-mic` used a synthetic monitor
+  and a private PulseAudio source. FFmpeg decoded five video frames and 48,000 mono
+  samples in a two-second AV1/Opus WebM. Separate tests denied each approval before
+  device access. Physical portal consent, A/V synchronization, system audio and long
+  recordings remain open.
+- **M8:** Optimized Wav2Vec transcription, Kokoro loopback, microphone retakes and the
+  release wake stress fixture passed. With MAGE and one busy worker pinned to two CPUs,
+  five negative controls, four joined commands and a split greeting passed, including
+  rearming and microphone release. A debug run missed the split greeting; an earlier
+  run sharing those CPUs with the sound and display servers missed a joined command.
+  After anchoring the greeting to speech onset and retrying empty transcripts
+  once, debug passed 20 shared-CPU rounds and another 10 with a busy worker.
+  These synthetic rounds do not establish reliability on physical microphones.
+  Virtual narration now starts at 40 ms with a smaller Linux playback buffer.
+  See [the test ledger](../TESTING.md#checked) for the trace and repeat checks.
+- **M9:** Built and extracted an unsigned Linux archive with OCR, audio and WebM.
+  Verified its checksum, binary equality, help, diagnostics, notices and 799-component
+  CycloneDX 1.5 inventory with strict schema validation. This was not a fresh OS, a
+  default-feature release build, or a check of signing, Windows or macOS packaging.
+
 ### Milestone crosswalk
 
 The numbers refer to the [system inventory](#1-system-inventory) and matching ledger rows.
@@ -537,11 +585,11 @@ physical takeover protection or release readiness.
 | M2 | 07, 09–10 | X11 capture, regions, ordered frame IDs, full numbered map recheck, secure overlaps and XRes bar exclusion. Display selections reject changed, zero-area and overflowing bounds. Verify mixed-scale mapping, compositor repaint and independent overlay exclusion. |
 | M3 | 05, 08, 11 | GTK typing, Xvfb form events, US and German XKB groups, same-control drag, single-use XRes paste into an empty clipboard, modifier release, held-key and echo guards. The ordinary desktop tool supports profile status only. Reviewed tool effects, cross-control drag, occupied clipboard restoration, composed text and physical takeover stress remain. |
 | M4 | 04, 06, 09–12 | Multi-step and per-effect review, bounded AT-SPI, redacted GPUI step editing, migration, multi-field binding and dry runs. GTK checked an OpenSky-saved form workflow and explicit X11 client switches with fresh review. Xvfb checked EWMH and ICCCM frames. Other platforms and automatic target resolution remain. |
-| M5 | 03, 11, 13–14, 17 | Mock Chat Completions, Responses and Gemini, bounded filtered follow-ups, task UUID, argument-free proposal summaries, optional rates, fixed and accessibility-based pixel masks, token and upload limits and duplicate rejection. GTK verified a semantic transition and an ignored Enter. Answers remain unverified. Need broader semantics, richer sensitive-content detection, capability discovery and live validation. |
-| M6 | 03, 11, 18 | Typed marks, coded errors, indexed bounds and legacy descriptions, Bash completion, PTY cancellation and timeout, guarded slow X11 input, provider/model selection and Linux RAM-only follow-ups. Separate clients retained text without pixels or tools in three protocol fixtures. Idle line clients release the lease and report SIGINT. Full exit matrix, non-Linux continuity and native Windows exclusion tests remain. |
+| M5 | 03, 11, 13–14, 17 | Mock Chat Completions, Responses and Gemini, bounded filtered follow-ups, task UUID, argument-free proposal summaries, optional rates, fixed and accessibility-based pixel masks, token and upload limits and duplicate rejection. Separate invocations checked profile, model and key isolation, decline, native errors, malformed JSON, HTTP 429, in-flight Stop and recovery. GTK verified a semantic transition and an ignored Enter. Answers remain unverified. Need broader semantics, richer sensitive-content detection, capability discovery and [authorized live validation](../TESTING.md). |
+| M6 | 03, 11, 18 | Typed marks, coded errors, indexed bounds and legacy descriptions, Bash completion, PTY cancellation and timeout, detached control refusal, empty and invalid stdin, guarded slow X11 input, provider/model selection and Linux RAM-only follow-ups. Separate clients retained text without pixels or tools in three protocol fixtures. Idle line clients release the lease and report SIGINT. Full exit matrix, non-Linux continuity and native Windows exclusion tests remain. |
 | M7 | 07–11, 18 | Temporary grant checks, final-poll revocation and subscription-loss tests, display-addition invalidation, bounded ScreenCast preview and Sway target binding checks. Linked headless Sway delivered one fixture-authorized click. Continuous recording and production conditional input remain. Windows and Apple binding checks were not native builds. |
 | M8 | 13, 15–16 | Trained Kokoro, Moonshine Base, Wav2Vec2, Whisper, RTen classification and OCR, virtual CPAL playback/capture, latched stalls, default-device checks, bounded same-device recovery and mock duplex rejection. Settings, physical echo, routing behind stable aliases, live interruption, quality evaluation and an embedded VLM remain. See [test evidence](../TESTING.md#checked). |
-| M9 | 01–02, 12, 17, 19 | GIF recovery, exclusive writers, slow-source checks, optional silent AV1 WebM decoded with FFmpeg, in-window recording banner, reviewed deletion, local diagnostics, 67 bar locales and [Linux packaging](assist-packaging.md) with notices and dependency inventory. System-wide recording visibility, accessible setup, detailed messages, signing, platform packages and installation checks remain. |
+| M9 | 01–02, 12, 17, 19 | GIF recovery, exclusive writers, slow-source checks, AV1 WebM with optional Opus microphone audio decoded with FFmpeg, in-window recording banner, reviewed deletion, local diagnostics, 67 bar locales and [Linux packaging](assist-packaging.md) with notices and dependency inventory. System-wide recording visibility, accessible setup, detailed messages, signing, platform packages and installation checks remain. |
 
 **Crosswalk audit (2026-12-20).** `just check-assist` includes the isolated
 screen CLI test and X11 form test. The run passed 163 Assist unit tests,
@@ -552,11 +600,29 @@ separately enabled cases. The extracted Linux debug executable matched the
 tested binary; strict CycloneDX 1.5 validation accepted 768 components and
 rejected an invalid type. `MAGE_TEST_FFMPEG=1` also decodes the AV1
 track and checks RGB values. The virtual microphone captured 80,000 samples
-at 16 kHz with PulseAudio latency set to 140 ms. Three consecutive 150 ms
-Kokoro playback and capture checks also passed. Forcing 40 ms led to
-intermittent failure. This is not an acoustic echo or hardware takeover test.
+at 16 kHz with PulseAudio latency set to 40, 140 and 150 ms. This is not
+an acoustic echo or hardware takeover test.
 The table distinguishes outstanding implementation from tests that still need
 native systems, physical devices or authorized endpoints.
+
+**Numbered controls, workflows and CLI (2026-12-26, Linux).** These checks
+cover parts of 04, 06, 10 and 18, not whole milestones.
+
+- `tests/assist-upstream.cjs` compared the release with OpenSky `dc0c17b3`:
+  495 local previews, 44 refusals, 148 recognized selections without a map
+  and 11 malformed selections. The last two groups check how commands are
+  classified, not where a click lands. Rust tests checked English and Chinese
+  choices 1–48, label clearance, crowded displays, fresh maps and expiry.
+  `tests/assist-form.sh` reached review on a real GTK field, declined the
+  selection and verified that hide, a bad choice and a local preview each
+  consumed the preceding map. This is an in-memory preview, not a transparent
+  desktop overlay.
+- The workflow tests rejected persisted labels containing braces or line
+  breaks. `tests/assist.rs` checked all three redacted preview spellings with
+  control disabled and refused replay and edits in that mode.
+- CLI tests checked `invalid_options`/2 for oversized input, including a
+  split UTF-8 character and a trailing command, and `disabled`/2 versus
+  `busy`/1 for Linux `--show`. The complete exit matrix remains open.
 
 **Overlay and workflow comparisons (2026-12-20).** With `../opensky` passed as
 the second argument, `tests/assist-window.sh` runs `app/visibility.js` against
@@ -639,7 +705,7 @@ These results do not establish production compositor or hardware support.
 | Wayland capture | Local preview for 1–60 seconds (default 10), up to four frames per second. Private PipeWire covered 17 shared-memory formats, HLG linear NV12, PQ tiled NV12 with modifier fallback, DRM timelines, rotation and AMD tiled and DCC BGRx. GPU tests covered four YUV layouts, full and limited BT.601/709/2020 and simulated device failure. Unit tests covered eight orientations, bounded affine previews, eight packed 10-bit layouts and BT.2020 HDR to SDR conversion. | The preview grant does not authorize saving a recording. Affine settings are local, not negotiated target coordinates. Unknown layouts and hidden links fail closed. | Check GNOME and KDE consent, monitor identity, HDR reference content, cadence, revocation under GPU load, hotplug, scaling, physical multi-GPU import, packed tiled YUV and other drivers. |
 | Wayland recording | `portal record [gif\|webm] SECONDS` requests a separate temporary monitor grant for 1–15 seconds. Saving requires successful closure. | No reuse of preview grants or system audio. | Verify consent, playback, Stop and revocation in live sessions. |
 | Wayland input | `portal bind X Y` checks identity, geometry, orientation and repeat pixels. Linked Sway 1.12 received a private Rust proposal. With fixture approval an XDG client received a click, scroll and plain key pair. | **No end-to-end input from MAGE.** The portal must authenticate the application, issue the private channel and bind trusted approval to the frame, surface, action and seat. Stock RemoteDesktop has no such operation. Drag and text sequences are not implemented. | Keep stock Sway refusing input. Verify real consent, focus handoffs, revocation, lock, disconnect and display changes during review. |
-| X11 | Xvfb compared EWMH and ICCCM clients. Missing client lists permit a bounded anonymous-frame search. Normal client state, ownership, unique title, geometry and review guards still apply. | No guessing through opaque frames, incomplete ownership or non-ASCII legacy titles. No raising override. | Exercise production reparenting and tiling managers, overlays and multiple monitors. |
+| X11 | Xvfb compared EWMH and ICCCM clients. On 2026-12-26 private Openbox, i3 and twm refused changed geometry and switched only after fresh approval. Missing client lists permit a bounded anonymous-frame search. Normal client state, ownership, unique title, geometry and review guards still apply. | No guessing through opaque frames, incomplete ownership or non-ASCII legacy titles. No raising override. | Exercise production desktop stacking, workspace changes, overlays and multiple monitors. |
 | Audio | `listen` and `transcribe` discard partial audio and offer one same-route retake. `live` and `duplex` end the failed session before offering one freshly reviewed session with the same endpoint and device IDs. Nothing is replayed. A private PulseAudio monitor and WebSocket peer check separate sessions and the replacement turn. | No stitching, driver-queue reconstruction, route migration or recall of audio already transmitted. Playback-only narration does not record a turn. | Induce busy and invalidated callbacks on hardware. Check substitutions behind stable device aliases, gaps, echo, recognition accuracy and server-side handling of disconnected partial turns. |
 | Localization | All 67 bar locales include action labels, redacted workflow steps, common diagnostics, microphone and portal reviews, restart warnings and live progress. Tests exercise template values, 67 upstream phrase rows and 15 shared labels. | The CLI, remaining device-specific and protocol diagnostics and free-form provider content are not automatically translated. | Native speakers should check meaning, text fit, font fallback, right-to-left layout and approval wording. |
 
@@ -765,7 +831,7 @@ and parameterized GTK replay without persisting the supplied value. The focus
 test refused an already focused field before input and verified Shift+Tab against
 the first named field. The compiled MAGE counterpart in
 `tests/assist-provider.py` used local Chat Completions, Responses and Gemini endpoints.
-Each checked 444 offline previews and estimates of $0.000050, $0.000100 and $0.000150
+Each checked 444 offline previews and estimates of $0.000050, $0.000085 and $0.000105
 over three requests. The client waited for the owner socket to reach mode 0600 before
 connecting. These are fixture rates, not an account balance or a billing check.
 

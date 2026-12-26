@@ -182,6 +182,51 @@ jobs:
             dist/*.zip
           if-no-files-found: error
 
+  # Signing keys stay on dedicated native hosts. Review these artifacts separately.
+  assist-native:
+    name: Sign Assist (${{ matrix.format }})
+    if: >-
+      vars.MAGE_SIGN_ASSIST == 'true' &&
+      startsWith(github.ref, 'refs/tags/v') && github.ref_protected
+    environment: assist-signing
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - format: dmg
+            runner: mage-macos-arm64
+          - format: msix
+            runner: mage-windows-x64
+    runs-on:
+      group: mage-assist-signing
+      labels: ${{ matrix.runner }}
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Sign and notarize the DMG
+        if: matrix.format == 'dmg'
+        shell: bash
+        env:
+          MAGE_MAC_IDENTITY: ${{ vars.MAGE_MAC_IDENTITY }}
+          MAGE_NOTARY_PROFILE: ${{ vars.MAGE_NOTARY_PROFILE }}
+        run: bash packaging/assist-macos.sh
+
+      - name: Sign the executable and MSIX
+        if: matrix.format == 'msix'
+        shell: pwsh
+        env:
+          MAGE_WINDOWS_CERT_SHA1: ${{ vars.MAGE_WINDOWS_CERT_SHA1 }}
+        run: ./packaging/assist-windows.ps1
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: assist-review-${{ matrix.format }}
+          path: dist/assist-native/
+          if-no-files-found: error
+
   release:
     name: Publish the release
     needs: [build, build-other, voices]
@@ -200,6 +245,7 @@ jobs:
 
       - uses: actions/download-artifact@v4
         with:
+          pattern: mage-*
           path: dist
           merge-multiple: true
 

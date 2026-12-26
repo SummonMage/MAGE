@@ -24,13 +24,14 @@ tmp=$(mktemp -d dist/.assist.XXXXXXXX)
 trap 'rm -r -- "$tmp"' EXIT
 root="$tmp/$name"
 install -Dm755 "$bin" "$root/mage"
-python3 - "$root" "$(uname -m)" <<'PY'
+python3 -B - "$root" "$(uname -m)" <<'PY'
 import json
-import re
 import subprocess
 import sys
 from pathlib import Path
-from urllib.parse import quote
+
+sys.path.insert(0, "packaging")
+from assist_inventory import write_inventory
 
 root, arch = Path(sys.argv[1]), sys.argv[2]
 output = subprocess.check_output([root / "mage", "assist", "--json", "--diagnostics"])
@@ -55,47 +56,12 @@ for option in ("audio", "ocr", "webm"):
 target = arch + "-unknown-linux-gnu"
 print(f"Packaging {target} with defaults and {', '.join(features)}.", flush=True)
 args = ["--frozen", "--target", target, "--features", " ".join(features)]
-tree = subprocess.check_output(
-    ["cargo", "tree", *args, "--edges", "normal,build", "--prefix", "none"], text=True
-)
-packages = set()
-for line in tree.splitlines():
-    name, version, *_ = line.split()
-    packages.add((name, version.removeprefix("v")))
-if ("mage", report.get("version")) not in packages:
-    sys.exit("Binary version does not match this checkout.")
-
-notices = root / "THIRD-PARTY-NOTICES"
-subprocess.run(["cargo", "about", "generate", *args, "--fail", "about.hbs", "-o", notices],
-               check=True)
-# about.hbs lists one crate and version per line in each Used by block.
-listed = set()
-for block in notices.read_text().split("\nUsed by:\n")[1:]:
-    listed.update(re.findall(r"^- (\S+) (\S+)", block.split("\n\n", 1)[0], re.M))
-external = {pair for pair in packages if pair[0] not in {"mage", "autokan"}}
-if listed != external:
-    sys.exit(f"Notice mismatch. Missing: {sorted(external - listed)}. "
-             f"Unexpected: {sorted(listed - external)}.")
-
-# This is a flat inventory, not a claim about which crates survived linking.
-inventory = {
-    "bomFormat": "CycloneDX",
-    "specVersion": "1.5",
-    "version": 1,
-    "components": [
-        {"type": "application" if name == "mage" else "library",
-         "name": name, "version": version,
-         "purl": f"pkg:cargo/{name}@{quote(version, safe='')}"}
-        for name, version in sorted(packages)
-    ],
-}
-(root / "sbom.cdx.json").write_text(json.dumps(inventory, indent=2) + "\n")
+write_inventory(root, report.get("version"), args)
 PY
 cp -r LICENSE README.md docs "$root/"
 install -Dm644 packaging/mage.desktop "$root/share/applications/mage.desktop"
 install -Dm644 assets/logo.png "$root/share/pixmaps/mage.png"
 install -Dm644 completions/mage.bash "$root/share/bash-completion/completions/mage"
-grep -Fq 'Copyright (c) 2026 Saad Kamal and Opensky contributors' "$root/THIRD-PARTY-NOTICES"
 tar -C "$tmp" -cf - "$name" | gzip -1 >"$tmp/$name.tar.gz"
 tar -C "$tmp" --compare -zf "$tmp/$name.tar.gz"
 ln -T "$tmp/$name.tar.gz" "$archive"

@@ -1,6 +1,7 @@
 # Desktop Assist
 
-Assist is an opt-in Rust feature. It is not a drop-in replacement for OpenSky.
+Desktop Assist is included in the standard build but turned off until you enable it.
+It is not a drop-in replacement for OpenSky.
 It does not run the JavaScript app or use command-line automation tools. Use a disposable
 desktop without sensitive windows. A screen capture includes other visible applications,
 not just the intended control. Do not dictate, paste or enter credentials here.
@@ -10,12 +11,12 @@ not just the intended control. Do not dictate, paste or enter credentials here.
 Build inside the dev shell:
 
 ```sh
-nix-shell --run 'cargo build --bin mage --features assist'
+nix-shell --run 'cargo build --bin mage'
 ```
 
-For speech and local OCR use `--features assist-audio,assist-ocr` instead. Add
-`local-voice` for offline Kokoro playback. Features do not install models. In the **user**
-`config.toml` (not the project), set:
+For local OCR add `--features assist-ocr`. Minimal builds need `assist,local-voice` for
+wake detection and `assist-audio` for the bar's other audio commands. Features do not
+install models. In the **user** `config.toml` (not the project), set:
 
 ```toml
 [desktop]
@@ -23,7 +24,25 @@ enabled = true
 backend = "assist"
 ```
 
-Restart MAGE. Press **Ctrl-X, J** to open a separate Assist window for the current tab.
+Restart MAGE. For hands-free activation, turn on **Listen for “Hey MAGE”** in
+Settings under **Assist**, or add `wake_word = true` under `[desktop]` above.
+This is a separate microphone opt-in. Say **“Hey MAGE, help”** in one utterance, or
+say **“Hey MAGE”**, wait for **listening…**, then speak within eight seconds.
+The bar opens with an editable draft. Check it and press **Enter** to submit; speech
+alone cannot run a command or approve an action. Close the bar to rearm the listener.
+To change the phrase for both Assist and `/voice`, set `wake_word = "hey sky"` under
+`[voice]` in the user configuration.
+
+While armed, the default microphone stays open. MAGE downloads Moonshine Base on
+first use, then recognizes speech locally, even if chat uses a remote provider.
+Wake detection does not save audio or send it to a provider. Turn the switch off
+to release the microphone. The listener yields to the Assist bar and `/voice`.
+If a greeting produces an empty transcript, MAGE retries the same audio once
+with different silence padding. It does not reopen the microphone for this
+retry or reinterpret unrelated words.
+
+Press **Ctrl-Shift-X, J** to open a separate Assist window for the current tab.
+Outside text fields, **Ctrl-X, J** also works. In the prompt, **Ctrl-X** cuts text.
 Press it again to close the bar. On X11 it asks the window manager to stay above other
 windows on all workspaces. Move it away from the target before starting: overlap
 blocks capture and the bar area is masked. Try `help`, `displays`, `display 0` and
@@ -58,12 +77,14 @@ after use.
 
 `mage assist stop` requests cancellation using the same data directory, including
 during terminal or bar review. The owner checks a unique marker per request.
-Cancellation is cooperative: it cannot interrupt a blocked OS call. Linux detects
-suspend by comparing boot and monotonic clocks. Start over after a detected suspend;
+Cancellation is cooperative: it cannot interrupt a blocked OS call. Linux, Windows
+and macOS compare continuous and awake clocks to detect suspend. Native Windows
+and macOS sleep/wake tests are still pending. Start over after a detected suspend;
 approvals do not resume. The marker contains no command, approval or screenshot.
 
-On Linux, start MAGE with `MAGE_ASSIST_REQUIRE_LOGIND=1` to require an active,
-unlocked logind session. Assist samples `Active` and `LockedHint` about every
+On Linux, graphical sessions with `XDG_SESSION_ID` and an X11 or Wayland session type
+require an active, unlocked logind session by default. `MAGE_ASSIST_REQUIRE_LOGIND=1`
+requires it explicitly. Assist samples `Active` and `LockedHint` about every
 150 ms while working. An unavailable service, inactive session, lock hint or
 stale sample cancels the task. This relies on the desktop publishing lock hints;
 it cannot detect every brief switch or replace a compositor-level input guard.
@@ -96,12 +117,21 @@ from a second terminal on the same profile. The fixed request asks the first
 listening window to focus the bar; it carries no prompt or approval. Both ends
 check the peer UID. Forwarding refuses a busy profile, pending review, settings
 page or open picker. The window manager decides whether to grant focus.
+On Linux, `--show` reports `disabled` (exit 2) when Assist is off and `busy`
+(exit 1) when it is on but no idle window is listening.
 
 The five standard folders use `org.freedesktop.FileManager1.ShowFolders` on Linux.
 Only an existing, private user-owned location below home is eligible. No arbitrary
 path or URI is accepted. Review the resolved destination. MAGE pins the folder
 and checks it again after review, but cannot prevent changes after D-Bus dispatch.
 Success reports a request, not proof that a particular window appeared.
+
+`apps` lists eligible destinations without starting them. Experimental Windows
+activation uses registered package IDs for Calculator, Camera, Media Player,
+Notepad, Sticky Notes, Spotify, Teams and WhatsApp. It excludes executable aliases
+and redirected or reparse-point folders. On macOS, only fixed Apple bundles under
+`/System` are eligible, with Finder for standard folders. No adapter runs an
+arbitrary command or looks up a replacement application after review.
 
 `mage assist --json --diagnostics` reports build features, OS, architecture,
 version, enabled/paused state and (on Unix) recording status, even while disabled.
@@ -125,22 +155,51 @@ dead keys, use an IME, remap keys or overwrite the clipboard. Use the primary gr
 for shortcuts. Check the active layout and the literal text
 before approval. Review the redacted sequence first for multi-step runs, then each
 effect separately. Handoff and recheck consume the same 30-second approval window.
-Animated screens and blinking carets can cause a safe refusal. Use `target show numbers`
-then `target click 1` for a numbered control. `point NAME` is read-only. AT-SPI needs
+Animated screens and blinking carets can cause a safe refusal. `point NAME` is read-only. AT-SPI needs
 to be available on the session bus, and the active window must report a verifiable PID.
 
-On native Linux X11, `drag 400 400 500 400` moves with the primary button held.
-Coordinates use the 0–1000 display grid. Both endpoints must identify the same
-enabled control. Assist rejects spans outside 4–2048 pixels and bounding boxes
+`point to the Save button`, `point at Save` and `highlight Save` mark a label
+without moving the pointer. Auto and Chinese modes also recognize `请指出保存按钮`
+and `請指出儲存按鈕`. A suffix (`button`, `按钮` or `按鈕`) matches a bare name
+only on a button. If a literal label and a role-qualified match both exist,
+Assist refuses to choose. If a valid map has no matching label, configured
+local OCR can mark unique text on the same frame. A rejected map, ambiguous
+label or protected overlap cannot be overridden by OCR. `read TEXT` requests
+OCR directly. Neither OCR route supplies click targets.
+
+Assist excludes secure controls and checks common sensitive labels on ordinary
+entries, including PIN, OTP, verification code, 密码 and 驗證碼. These checks
+also apply to numbered choices and the accessibility check before sharing a
+screenshot. They do not detect all secrets.
+
+Use `target show numbers`, then `target click 1` or `target click number one`
+within 20 seconds. In a `--control --lines` session, omit `target`. In Auto or
+Chinese mode you can use `显示编号`, `点击编号二` and `隐藏编号`, or
+`顯示編號`, `點擊編號二` and `隱藏編號`. There are at most 48 choices.
+Controls without room for a distinct badge are omitted. Use `hide numbers` to
+clear the list. The next request consumes it, even a preview or a bad choice.
+A click requires a fresh, unchanged control map and the usual approval.
+On Linux X11 with SHAPE 1.1 and a 24-bit display, `show numbers` also draws
+click-through badges on the desktop. They disappear on the next command,
+Stop, a focus or window geometry change, or expiry. The preview remains
+available if the server cannot display the overlay.
+
+On X11 and the experimental Windows and macOS backends, `drag 400 400 500 400`
+moves with the primary button held.
+Coordinates use the 0–1000 display grid. A coordinate pair must stay on the same
+enabled control. `drag SOURCE to DESTINATION` instead resolves two distinct
+accessible controls. Assist rejects spans outside 4–2048 pixels and bounding boxes
 that overlap other actionable or protected controls. It checks the focused client,
 pointer, keys, buttons and input activity along the path. A failure after button
 down requests release; it cannot undo a partial drag. Do not use this for moving
 files between applications.
 
-`paste TEXT` is a direct local command on native Linux X11 for a focused,
-non-protected text entry. It uses Ctrl+V, the primary layout and a temporary
-clipboard owner. The clipboard must be **empty**: Assist never copies or replaces
-its previous contents. One UTF-8 transfer is allowed to the focused X client's
+`paste TEXT` is a direct local command for a focused, non-protected text entry.
+Windows and macOS type directly without reading the clipboard. On native X11
+with an occupied clipboard, Assist preflights the
+string for direct typing and refuses unmappable text rather than reading or
+replacing the selection. With an empty clipboard, it uses Ctrl+V, the primary
+layout and a temporary owner. One UTF-8 transfer is allowed to the focused X client's
 process, checked with XRes. Assist drops its own selection when the request ends.
 Clipboard managers and applications that use other processes may prevent delivery.
 Do not paste secrets. X11 does not provide confidentiality or prove who initiated
@@ -153,8 +212,12 @@ or focus can prevent use. On macOS 14+ the ScreenCaptureKit, Accessibility and Q
 paths need Screen Recording, Accessibility, Input Monitoring and permission to post
 events. Grant permissions only to a trusted build. Start with `displays` and `observe`
 in a disposable session. Permission failures do not trigger an external control tool.
+In Setup or Commands, click a permission name to open its system settings pane
+on macOS, or the microphone pane on Windows. This never grants access. Finish or
+clear a pending draft before using these buttons.
 
-On Wayland, `observe`, `read TEXT` and `classify` use the interactive screenshot portal.
+On Wayland, `observe`, `read TEXT`, `point NAME` and `classify` use the interactive
+screenshot portal. Portal pointing uses OCR directly, not an accessibility map.
 `portal stream` requests a monitor-only ScreenCast session. After review, Assist
 shows live local previews at most four times per second. Identical frames
 skip preview updates. After three repeats the sampling interval doubles,
@@ -207,7 +270,8 @@ delivery. Frames already seen cannot be recalled. This is not a recording grant.
 
 To save a local clip, request `portal record 3` (GIF) or `portal record webm 3`
 (`assist-webm`). Choose 1–15 seconds. This requires interactive control, a
-separate recording review and a fresh monitor selection. The preview transform
+separate recording review and a fresh selection. Insert `window` after `record` for
+one window instead, for example `portal record window webm 3`. The preview transform
 does not apply. The clip stays in memory until sharing closes successfully.
 Wayland WebM samples up to four frames per second at up to 1920×1080
 (1080×1920 in portrait). It buffers up to 178 MiB of pixel data and encodes
@@ -217,6 +281,18 @@ may take longer than recording. During longer saves, WebM reports how many
 frames it has encoded.
 Stop, refusal, revocation during capture or an encoding failure discards it.
 Successful recordings go in the local `recordings` directory.
+
+With both `assist-webm` and `assist-audio`, `portal record webm mic 3` also
+records the reviewed microphone (1–10 seconds, mono Opus). Alternatively, use
+`portal record webm system SERIAL 3`, replacing `SERIAL` with the `object.serial`
+of a PipeWire `Audio/Sink` from `pw-dump`, **not** its node ID. This records all
+applications playing to that output, even with `portal record window webm system SERIAL 3`.
+Audio starts only after the first accepted frame and needs its own approval.
+For system audio, confirm the output name, serial and node on the live PipeWire
+connection before capture begins. The clip clock starts with the first audio
+batch, not while negotiating the streams.
+An unavailable or ambiguous monitor fails rather than substituting another source.
+Other recording commands remain silent.
 
 For an additional **preview-only** transform, set
 `MAGE_ASSIST_PREVIEW_AFFINE='a,b,c,d,tx,ty'` with numeric values. After
@@ -280,6 +356,7 @@ target/debug/mage assist --control --lines
 
 Requests are limited to 64 KiB, including the line terminator on stdin. An oversized
 line ends the client rather than interpreting a trailing fragment as a new request.
+Oversized requests report `invalid_options` (exit 2) on stdin and in arguments.
 With no request argument, stdin is a stream of requests, one per nonblank line.
 Use `-` for a single multiline request. With `--control`, stdin is always a single
 request unless you explicitly pass `--lines`. The last failing line sets the
@@ -289,6 +366,9 @@ their own status. Both `--provider=lab`
 and `--provider lab` work, as do both forms of `--model`.
 The JSON error codes `busy` and `paused` distinguish profile conflicts from other
 request failures. Both exit with status 1. Do not retry an uncertain input effect.
+JSON `status` and `done` records include the OpenSky `text` field alongside
+`message`. Decode the JSON before comparing text. Control characters are escaped
+on the wire and in terminal output.
 On native X11 `--slow` uses checked intermediate pointer positions and a cancellable
 quarter-second pause after input. It does not relax takeover or focus checks.
 
@@ -339,7 +419,8 @@ It defaults to observation. Control requires a terminal and a fresh approval cha
 for effects. `--json` returns requested results on stdout; treat names, answers, paths
 and transcripts as sensitive. Do not redirect them to shared logs. CLI review itself
 can alter captured pixels; use a separate display or a covered terminal with `target`.
-Ctrl-C cancels. A process lease serializes requests within one data profile.
+Ctrl-C cancels with exit code 130. On Unix, SIGTERM cancels with exit code 143.
+A process lease serializes requests within one data profile.
 Unix uses a file lock. Windows opens the lease file without sharing; native
 Windows contention and crash recovery still need verification.
 
@@ -368,7 +449,19 @@ delete workflow Greeting
 ```
 
 Steps are bounded, and substitutions are literal. Keep secrets out of workflow files.
+`dry run workflow`, `dry-run workflow` and `preview workflow` show the same
+redacted steps without requiring `--control` or running them. Saved labels
+must be single-line literals without placeholder braces.
 Review is per action. A refusal stops the remaining steps; it does not undo earlier actions.
+`wait for NAME` retries only a missing visible name. An ambiguous, disabled,
+protected or covered match stops the workflow instead of waiting for a different
+control to become eligible. Multi-step named clicks and drags also retry missing
+targets in the same context for up to five seconds. `expect NAME` is immediate.
+`drag SOURCE to DESTINATION` requires two distinct accessible controls and an
+unobstructed path. A coordinate drag remains confined to one control. `point NAME`
+can mark a unique OCR match when there is no accessible match; that mark cannot
+authorize input. Use `click button Save` or `click Save button` to require a
+button role. A workflow splits drag endpoints before substituting parameters.
 `list workflow NAME` shows required input roles, not values. For multiple fields
 use `with {"body":"Hello","box":"Draft"}`. A single field takes a literal value.
 Existing v1 files are read in memory and upgraded to v2 on the next successful mutation.
@@ -409,11 +502,17 @@ Linux activation uses fixed D-Bus destinations, not the system's default browser
 For example `browser` names GNOME Web (`org.gnome.Epiphany`). Review the actual
 destination before approving. Some distributions require an already-running app.
 
+After a scroll, “scroll a little more” uses the last direction on that same
+target for less than 15 seconds. With automatic or Chinese command recognition,
+“再滚动一点”, “再滾動一點” and “再捲動一點” have the same meaning. Without a
+recent matching scroll, MAGE refuses rather than guessing a direction.
+
 ## Optional services
 
 * `auto GOAL` requests one click, key, text or scroll at a time. It reviews each upload and
   each input separately, rechecks controls, then observes again. The planner must name a
-  new actionable control in `expect_new` or an existing control in `expect_focus`.
+  new actionable control in `expect_new`, an existing control in `expect_focus`,
+  or an existing control changing state in `expect_enabled` or `expect_disabled`.
   Review shows the expected change. A new control must be absent before input and
   resolve uniquely afterward. A focus target must start unfocused, keep its identity,
   location and other properties, and become the only focused control. Value changes
@@ -455,7 +554,7 @@ destination before approving. Some distributions require an already-running app.
 * `listen 4` asks to send up to four seconds from the default microphone to the explicitly
   configured loopback Whisper service (`MAGE_ASSIST_WHISPER_PORT`, `/inference`). A draft
   never executes. `say TEXT` sends reviewed text to `MAGE_ASSIST_TTS_PORT` on loopback
-  (`/v1/audio/speech`) and plays PCM on the default output. Both require `assist-audio`.
+  (`/v1/audio/speech`) and plays PCM on the reviewed output. Both require `assist-audio`.
   MAGE does not start either service. They are not embedded Rust speech models.
 * `live 4` uses `assist-audio` and streams a reviewed four-second microphone turn to
   `ws://127.0.0.1:<MAGE_ASSIST_LIVE_PORT>/v1/realtime?model=gpt-realtime`. It requests
@@ -481,8 +580,11 @@ destination before approving. Some distributions require an already-running app.
   entire request. The new session has its own time limit, the same destination
   and the same input and output device IDs. Stop, a changed route, a protocol
   error or a second interruption ends the request. `narrate` is playback only.
-* `transcribe 3` records 1–10 seconds after review, without a speech server, with
-  `assist-audio,assist-ocr`. Set `MAGE_ASSIST_WAV2VEC_MODEL` to an absolute RTen model path,
+* `transcribe 3` records for three seconds after review (choose 1–10 seconds).
+  The default desktop build uses the same local Moonshine Base model as wake
+  detection. The first use downloads the model if needed. Audio stays on the device.
+  To use Wav2Vec2 instead, build with `assist-audio,assist-ocr`. Set
+  `MAGE_ASSIST_WAV2VEC_MODEL` to an absolute RTen model path,
   `MAGE_ASSIST_WAV2VEC_BYTES` to its exact size (up to 512 MiB) and `MAGE_ASSIST_WAV2VEC_SHA256`
   to its trusted hex digest. Use the English `facebook/wav2vec2-base-960h` vocabulary,
   float `[1,samples]` input at 16 kHz and float `[1,frames,32]` logits. Output is a draft.
@@ -497,7 +599,89 @@ destination before approving. Some distributions require an already-running app.
 * `read TEXT` uses `assist-ocr` and local RTen models. Under `[desktop.ocr]` set absolute
   `detection_model` and `recognition_model` paths and their respective `detection_sha256`
   and `recognition_sha256` hex digests verified against a trusted manifest. No download is
-  attempted. A match is a read-only mark, never a click authorization.
+  attempted. `read` matches a whole line or an individual word. Repeated words,
+  even on the same line, are ambiguous. A match is a read-only mark, never a
+  click authorization.
+
+### Local models, sound and storage
+
+`audio-devices` lists input and output IDs. Set `input_device` and `output_device`
+under global `[desktop.audio]` to pin devices instead of reviewing the current
+defaults. `volume_percent` accepts 0–100. Non-live `speed_percent` accepts 75–150;
+resampling changes pitch. A missing selected device is not permission to switch.
+
+`caption [QUESTION]` is a read-only `assist-ocr` command for a trusted, user-supplied
+RTen graph. Set `model`, `model_bytes` (at most 512 MiB), `model_sha256` and
+`license` in global `[desktop.caption]`. In order, inputs are the same normalized
+image as `classify`, UTF-8 question bytes as int32 `[1,N]` and the generated prefix
+as int32 `[1,M]`. The graph returns float `[1,257]` next-token logits; token 256
+starts and ends the answer. The decoder uses greedy selection, an eight-second
+deadline and a 512-byte limit. No weights ship with MAGE. Output is untrusted text
+and is never executed or used as a target.
+
+`local plan GOAL` uses a separate graph pinned under `[desktop.planner]` with
+the same tensor and byte conventions. Its output must be one JSON object with
+`actions` and exactly one `expect_new`, `expect_focus`, `expect_enabled` or
+`expect_disabled` field. It cannot supply a command line, endpoint or new tool.
+Review the masked screen before inference and the exact proposed input before
+delivery. Only one supported action is allowed. The same target, activity and
+postcondition checks as `auto` apply. It neither retries nor calls a provider.
+`local auto GOAL` repeats this process for up to four verified inputs. Each
+turn needs a new screen review and a separate input review. Previously sent
+inputs stay in the repeat guard. The graph can request an early stop with
+exactly `{"stop":true}`. Stopping does not establish that the goal was met.
+`plan failures` lists up to eight failed planning stages in the current session.
+Only fixed category names are retained in memory, not targets, commands, model
+responses or error messages. The history is not shared with a model.
+
+Use `models check vision`, `models install caption` or `models remove ocr`.
+Choose `vision`, `caption`, `planner`, `ocr` or `wav2vec` (also needs `assist-audio`).
+Installation copies existing, pinned files into the private Linux model cache
+after review. It does not download weights. Supply the model's license declaration
+in its global section or `MAGE_ASSIST_WAV2VEC_LICENSE`. Checking bytes and pins
+does not establish that a graph runs or that the license covers your use.
+
+`diagnostics` reports a limited set of non-content fields. `retention` explains
+local storage. `prune recordings 30` reviews removal of completed GIF and WebM
+recordings older than 30 days; it does not remove workflows or partial files.
+For the CLI, `--no-attachments` blocks screenshot uploads and `--log` writes
+redacted events to standard error.
+`--max-steps N` with `--control` lowers the sequence or automatic input limit
+(1–16). An overlong sequence is rejected before its first step; automatic
+planning stops at the limit. `--timeout SECONDS` cancels an individual live
+request after 1–600 seconds, including review time. Each line gets a fresh
+deadline. Cleanup may take longer. Check the desktop before retrying.
+
+### Provider discovery, credentials and budgets
+
+`provider models` reviews a GET to the selected provider's model catalog. It
+sends the configured credential but no prompt, history or screenshot. It shows a
+bounded first page, not a guarantee of vision support. Use the same profile prefix
+as for `ENDPOINT` and `MODEL` for each of the following settings:
+
+* `KEY_STORE=system` selects the native credential store instead of the private
+  profile key. Lookup follows review and never falls back or requests an unlock.
+  Do not combine a store with a key file. `KEY_FILE`, `KEY` and `API_KEY` are
+  not supported Assist profile settings.
+  * Linux Secret Service requires one unlocked item matching `application=mage-assist`,
+    `profile=default` or `profile=profile:ID`, and `endpoint` equal to the request URL.
+  * Windows Credential Manager and macOS Keychain use target or service
+    `mage-assist:TAG:DIGEST`. `TAG` is `default` or `profile:ID`. `DIGEST` is the
+    lowercase hexadecimal SHA-256 of the configured request URL as serialized,
+    not the catalog URL. Use printable non-space ASCII. Windows generic credentials
+    use UTF-16LE without a terminator (2,560 bytes maximum). macOS requires a
+    single nonsynchronizing generic password with account `TAG` (8,192 raw bytes
+    maximum) in the data-protection Keychain accessible to the signed app.
+* `KEY_STORE=chatgpt` uses MAGE's existing sign-in only in cloud builds, with
+  `PROTOCOL=responses` and `ENDPOINT=https://api.openai.com/v1/responses`.
+  An account may not have access to these API routes. No other host receives the token.
+* `ACCOUNT` is an explicit shared name (1–32 lowercase ASCII letters or digits).
+  Set `ACCOUNT_MAX_TOKENS`, `ACCOUNT_MAX_USD` or both. A dollar cap requires
+  exact model pricing. For example, set `MAGE_ASSIST_ACCOUNT=lab` and
+  `MAGE_ASSIST_ACCOUNT_MAX_TOKENS=20000`. Profiles sharing the name share
+  `assist/budget-lab.json`. The planner reserves before sending and retains
+  the reservation if usage is missing. These local limits cannot enforce a
+  provider-wide billing cap across machines.
 
 ### Fixed planner privacy masks
 
@@ -521,42 +705,45 @@ windows or distinguish identical layouts. Neither mask redacts prompts or record
 
 Set `MAGE_ASSIST_PRICES` (or `MAGE_ASSIST_LAB_PRICES` for profile `lab`) to a JSON
 map of exact model IDs to USD per million input and output tokens. For example,
-`{"mock":{"input":1,"output":2}}` uses illustrative rates. Estimates use reported
-usage, not preflight token counts. Missing rates or incomplete usage suppress the
+`{"mock":{"input":1,"cached_input":0.5,"output":2}}` uses illustrative rates.
+`cached_input` defaults to `input`. Cache reads count toward the full token
+limit. Inconsistent reported totals stop planning. Estimates use reported
+usage, not preflight counts. Missing rates or incomplete usage suppress the
 estimate. This is neither a billing guarantee nor a spending cap.
 
 ## Port ledger
 
 The numbers correspond to [the system inventory](opensky-port.md#1-system-inventory).
-Items below are remaining work, not implicit fallbacks.
+Implementation and acceptance are separate. The latest changes below have not yet been
+built or exercised; see [the acceptance list](../TESTING.md). Gaps are not implicit fallbacks.
 
-| System | Delivered | Remaining acceptance work |
+| System | Implementation | Remaining work |
 | --- | --- | --- |
-| 01 Lifecycle | Independent window, per-owner state, cancellation, process lease, Linux forwarding, tray reconnection and X11 Stop and Pause listeners | Login, compositor policy and real tray host checks |
-| 02 Surface | Setup, local suggestions and preview, status, review, language settings, action labels and redacted steps in 67 bar variants | Permission repair, menus, unmapped backend messages, translation review and magnifier |
-| 03 Task lifetime | Scoped previews and teardown, process lease, per-request stop marker, stale recovery, Linux suspend detection, cancellable review and profile pause with fresh-session resume | Durable identities, display leases, lock, native sleep elsewhere, global controls and progress |
-| 04 Commands | Local parser, literal trailing spaces, scroll memory, fixed D-Bus activation list; automated 40-phrase and negation replay for three platforms | App discovery, generated corpus, all aliases/locales and shortcut layouts |
+| 01 Lifecycle | Independent window, per-owner state, cancellation, process lease, Linux forwarding, tray reconnection, recording status and Stop/Pause menu and listeners | Login, compositor policy and real tray host checks |
+| 02 Surface | Setup and permission links, draft-safe menu, zoomable review, status, language settings, action labels and redacted steps in 67 bar variants | Unmapped backend messages, translation and assistive-technology review |
+| 03 Task lifetime | Scoped previews, owner and epoch continuity, lease, remote Stop, stale recovery, suspend and seat guards, cancellable review and pause with fresh-session resume | Display leases, lock and sleep coverage, global takeover and progress |
+| 04 Commands | Local parser, literal trailing spaces, scroll memory, D-Bus discovery, fixed Windows package and macOS bundle activation, phrase and negation replay | Generated corpus, additional mappings, locales and shortcut layouts |
 | 05 Actions | Typed batches, bounds, support checks and failed index with redacted completed prefix even on re-observation errors | Full fixture parity, origin/capability matrix and execution of every shape on every target |
-| 06 Workflows | Graphical step editor, save, import, inspect, dry run, sequence and effect review, delete, wait, expect, v1 migration, input roles, multi-field binding, GTK traversal and explicit X11 switches | Automatic target resolution, broader window-manager and external compatibility fixtures |
+| 06 Workflows | Graphical editor, save, import, inspect, dry run, sequence and effect review, delete, missing-only auto-wait, expect, named drag, pointing, migration, input roles, multi-field binding, GTK traversal and explicit X11 switches | Broader window-manager and external compatibility fixtures |
 | 07 Capture | Native X11, experimental GDI and ScreenCaptureKit, Wayland screenshot and bounded live PipeWire previews | Native OS testing, longer streams, hotplug, mixed-DPI and rotation |
-| 08 Input | Reviewed XTEST chords, active XKB typing, same-control drag, empty-clipboard XRes paste, held-key and raw echo guards, pointer verification, experimental SendInput and Quartz, opt-in patched Sway input, XWayland rejection | No stock Wayland injection. Physical Sway verification, IMEs, occupied clipboard restoration and cross-control drag remain incomplete. |
-| 09 Targeting | PID-scoped AT-SPI with traversal limits and active-frame recheck, UIA and AX inspection; ordered frames, full map and secure-overlap checks | Native OS fixtures, occlusion, stale-map stress tests and accessibility actions |
-| 10 Marks | Numbered targets, optional OCR and in-memory previews | Transparent click-through marks, font coverage and a real model corpus |
-| 11 Safety | Approval expiry after observation, single-use permits, protected fields, cross-process Stop and scripted no-delivery tests | Global takeover, uninterruptible calls and broader sensitive-screen tests |
-| 12 Media | Region cropping, clipboard owner, GIFs, optional silent AV1 WebM, countdown, exclusive writers, stale partial cleanup, status, listing and reviewed deletion | Desktop-wide recording light, clipboard integration, audio muxing and long-run load |
-| 13 Providers | Chat Completions, Responses and Gemini protocols with bound credentials, fixed and accessibility-based masks and optional rate estimates | Live provider validation, capability discovery, OAuth and parity with MAGE transport/accounting |
-| 14 Planner | Reviewed visual turns, text follow-ups, in-memory task IDs, aggregate usage, duplicate rejection and GTK semantic postconditions | Broader semantic outcomes, richer failure history and account-aware cost limits |
-| 15 Local inference | Trained RTen OCR, classifier and CTC tests, Kokoro and Moonshine Base round trip | Embedded general visual planning, provisioning, resource and license checks |
-| 16 Speech | CPAL, drafts, playback, callback stall detection, one same-route rebuild, reviewed retakes and fresh live or duplex sessions, negotiated PCM checks | Settings, longer sessions and physical device and echo tests |
-| 17 Storage | User opt-in, separate data folder and in-memory previews | Redacted diagnostic export, retention controls, credential-store integration |
-| 18 CLI | One-shot and line mode, typed local marks and screen bounds, legacy descriptions, coded errors, Bash completion, previews, terminal review, provider/model selection, Linux RAM-only continuation, remote stop and recovery | Richer error taxonomy, attachment overrides, logs, exit parity and native Windows contention tests |
-| 19 Delivery | Feature gates, literal offline fixtures, scripted review checks, disposable desktops, Linux archive, dependency inventory and notices | Full fixture harness, platform packages, permission manifests, signing and release checks |
+| 08 Input | Reviewed XTEST chords, XKB typing, sampled drag preflight, named drags, empty-selection paste and direct typing, experimental SendInput and Quartz drags, chords and takeover guards, opt-in patched Sway input | No stock Wayland injection. IMEs, native delivery and physical takeover checks remain open. |
+| 09 Targeting | PID-scoped AT-SPI with traversal limits and active-frame recheck, UIA and AX inspection; ordered frames, full map and secure-overlap checks, button-qualified labels | Native OS fixtures, occlusion, stale-map stress tests and accessibility actions |
+| 10 Marks | Single-use numbered targets, English and Chinese choices and pointing, X11 click-through badges, in-memory previews and accessibility-first read-only OCR fallback | Other overlays and platforms, font coverage and a broader OCR corpus |
+| 11 Safety | Approval expiry after observation, single-use permits, protected fields and sensitive-label checks, cross-process Stop and scripted no-delivery tests | Global takeover, uninterruptible calls and broader sensitive-screen tests |
+| 12 Media | Region cropping, bounded X11 PNG/INCR, GIF and AV1 WebM, selected monitor or window, reviewed microphone or PipeWire output monitor, recording badge, exclusive writers and reviewed deletion | Physical portal and audio sync checks, clipboard interoperability and long-run load |
+| 13 Providers | Chat Completions, Responses and Gemini, reviewed catalog, Secret Service, Credential Manager, data-protection Keychain, optional MAGE sign-in, masks and cache-aware estimates | Live authorization, vault provisioning, model compatibility and accounting parity |
+| 14 Planner | Reviewed turns, text follow-ups, task IDs, account caps, duplicate rejection, redacted failure stages and new-control, focus and enabled-state outcomes | Broader outcomes and recovery without replay |
+| 15 Local inference | RTen OCR, classification, byte-level captioning, one-step and bounded multi-turn planning, CTC, Kokoro, Moonshine, pinned offline installation, license declaration and resource checks | Compatible caption and planning weights, model acceptance and long-running inference cancellation |
+| 16 Speech | Configured input and output routes, playback speed and volume, callback stall detection, same-route rebuild, reviewed retakes and fresh live or duplex sessions | Longer sessions and physical device and echo tests |
+| 17 Storage | User opt-in, separate data folder, in-memory previews, native credential lookup, redacted diagnostics, retention information and reviewed recording pruning | Native vault and crash-path privacy checks |
+| 18 CLI | One-shot and line mode, step and time limits, typed marks, legacy descriptions, coded errors, Bash completion, terminal review, profiles, attachment opt-out, redacted logs, Linux RAM-only continuation and remote Stop | Exit parity and native Windows contention and console checks |
+| 19 Delivery | Feature gates, offline fixtures, review scripts, disposable desktops, Linux archive, native staging, privacy manifest, inventory, notices and opt-in signing workflows | Full fixture harness, native signing and clean-machine release checks |
 
 ### What is blocked, and what is not
 
 **Unfinished software:** the gaps above are not a hardware waitlist. In particular
 support for other Wayland compositors, local action and workflow coverage, provider adapters,
-redaction, CLI protocol, setup, fixtures, platform packaging and audio muxing need engineering.
+redaction, CLI protocol, setup, fixtures and platform integration still need engineering.
 The diagnostic `portal guard` command never sends input.
 See the [delivery decision](opensky-port.md#08-os-input-application-launch-paste-and-permissions).
 
@@ -575,6 +762,8 @@ heuristics cannot guarantee detection of sensitive content. Review the entire di
 Use `nix-shell --run 'just check-assist'` for the feature combinations, CLI and
 disposable X server test. Run `just check` as well for the normal MAGE matrix.
 The Linux test creates its own server; do not point tests at your live session.
+For the latest private compositor, microphone, OCR, provider and packaging checks,
+see the [OpenSky acceptance ledger](opensky-port.md#acceptance-checks-2026-12-26).
 
 On 2026-12-20 an isolated Xvfb/GTK run of `auto type hello` made two calls to a
 loopback mock with just one current image per call. Three separate terminal challenges
