@@ -437,7 +437,7 @@ impl OpenAiEndpoint {
         super::dump_request(&body);
         let response = super::send_with_retry(
             || async {
-                meter.reserve()?;
+                meter.reserve().await?;
                 let builder = client
                     .post(&url)
                     .header("content-type", "application/json")

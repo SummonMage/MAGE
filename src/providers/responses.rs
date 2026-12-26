@@ -279,7 +279,7 @@ pub(crate) async fn complete(
     let (body, meter) = super::budget::Meter::prepare(&endpoint.policy, &request, &body, route)?;
     let response = super::send_with_retry(
         || async {
-            meter.reserve()?;
+            meter.reserve().await?;
             super::dump_request(&body);
             let mut builder = client
                 .post(&url)

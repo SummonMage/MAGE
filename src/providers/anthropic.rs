@@ -425,7 +425,7 @@ impl AnthropicEndpoint {
         };
         let response = super::send_with_retry(
             || async {
-                meter.reserve()?;
+                meter.reserve().await?;
                 let mut builder = client
                     .post(&url)
                     .header("content-type", "application/json")

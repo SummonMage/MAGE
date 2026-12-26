@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 #[derive(Clone, Debug, Default)]
 pub struct Policy {
@@ -58,15 +59,51 @@ impl InputBudget {
         self.session.get_or_init(|| session.to_owned());
     }
 
-    fn reserve(&self, policy: &Policy, estimate: u64, diagnostic: &str) -> anyhow::Result<i64> {
-        self.reserve_at(
-            &mut crate::usage::get().db(),
-            policy,
-            estimate,
-            diagnostic,
-            chrono::Utc::now().timestamp(),
-        )
-        .map_err(|error| BudgetExceeded(error.to_string()).into())
+    async fn reserve(
+        &self,
+        log: &crate::usage::UsageLog,
+        policy: &Policy,
+        estimate: u64,
+        diagnostic: &str,
+    ) -> anyhow::Result<i64> {
+        // A transcript save or index update can outlast SQLite's busy timeout.
+        // Wait outside the usage mutex, before sending anything to the provider.
+        let mut delay = Duration::from_millis(20);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            let result = {
+                let mut db = log.db();
+                db.busy_timeout(Duration::ZERO)?;
+                let result = self.reserve_at(
+                    &mut db,
+                    policy,
+                    estimate,
+                    diagnostic,
+                    chrono::Utc::now().timestamp(),
+                );
+                db.busy_timeout(crate::store::BUSY_WAIT)?;
+                result
+            };
+            let error = match result {
+                Ok(id) => return Ok(id),
+                Err(error) => error,
+            };
+            if error
+                .downcast_ref::<rusqlite::Error>()
+                .and_then(rusqlite::Error::sqlite_error_code)
+                != Some(rusqlite::ErrorCode::DatabaseBusy)
+            {
+                return Err(BudgetExceeded(error.to_string()).into());
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(BudgetExceeded(
+                    "MAGE's usage database stayed busy for 30 seconds. No request was sent. Retry the turn.".into(),
+                )
+                .into());
+            }
+            tokio::time::sleep(delay).await;
+            delay = (delay * 2).min(Duration::from_millis(250));
+        }
     }
 
     fn reserve_at(
@@ -261,9 +298,16 @@ impl<'a> Meter<'a> {
         ))
     }
 
-    pub fn reserve(&self) -> anyhow::Result<()> {
+    pub async fn reserve(&self) -> anyhow::Result<()> {
         if let Some(budget) = self.budget {
-            let id = budget.reserve(self.policy, self.estimate, &self.diagnostic)?;
+            let id = budget
+                .reserve(
+                    crate::usage::get(),
+                    self.policy,
+                    self.estimate,
+                    &self.diagnostic,
+                )
+                .await?;
             self.reservation.store(id, Ordering::Relaxed);
         }
         Ok(())
@@ -360,6 +404,54 @@ mod tests {
         );
         budget.reserve_at(&mut db, &policy, 510_000, "", 0).unwrap();
         assert!(budget.reserve_at(&mut db, &strict, 1, "", 0).is_err());
+    }
+
+    #[tokio::test]
+    async fn busy_writer_delays_a_reservation_without_duplicating_it() {
+        let path = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let log = crate::usage::UsageLog::open_at(&path).unwrap();
+        let writer = crate::store::connect(&path).unwrap();
+        let budget = InputBudget::new();
+        budget.bind("one");
+        let policy = Policy {
+            provider: "chatgpt".into(),
+            limits: [100, 0, 0],
+            ..Default::default()
+        };
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        {
+            let pending = budget.reserve(&log, &policy, 60, "cancelled");
+            tokio::pin!(pending);
+            assert!(futures::poll!(&mut pending).is_pending());
+        }
+        {
+            let pending = budget.reserve(&log, &policy, 60, "sent");
+            tokio::pin!(pending);
+            assert!(futures::poll!(&mut pending).is_pending());
+            let timeout: u32 = log
+                .db()
+                .query_row("PRAGMA busy_timeout", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(
+                Duration::from_millis(timeout.into()),
+                crate::store::BUSY_WAIT
+            );
+            writer.execute_batch("COMMIT").unwrap();
+            pending.await.unwrap();
+        }
+        let error = budget.reserve(&log, &policy, 41, "").await.unwrap_err();
+        assert!(error.is::<BudgetExceeded>());
+        let attempts: (i64, String) = writer
+            .query_row(
+                "SELECT count(*), diagnostic FROM plan_requests",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(attempts, (1, "sent".into()));
+        drop(writer);
+        drop(log);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

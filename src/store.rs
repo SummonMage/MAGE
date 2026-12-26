@@ -224,7 +224,7 @@ pub fn get() -> &'static Store {
 }
 
 /// How long to wait for another process that has the database locked.
-const BUSY_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+pub(crate) const BUSY_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Use the same WAL policy for session writes, derived indexes and usage
 /// telemetry. Otherwise a secondary connection syncs the WAL on every step.
@@ -736,6 +736,8 @@ fn fts_query(query: &str) -> String {
 }
 
 fn save(connection: &mut Connection, write: &SessionWrite) -> anyhow::Result<()> {
+    // Parse the transcript before taking the write lock other tabs need to send.
+    let indexed: Vec<_> = write.messages.iter().map(|data| index_text(data)).collect();
     let tx = connection.transaction()?;
     tx.execute(
         "INSERT INTO sessions (id, project, cwd, title, model, created, updated, usage, context_tokens, todos, model_choice)
@@ -768,8 +770,8 @@ fn save(connection: &mut Connection, write: &SessionWrite) -> anyhow::Result<()>
         let mut insert = tx.prepare(
             "INSERT INTO message_text (session, seq, role, body) VALUES (?1, ?2, ?3, ?4)",
         )?;
-        for (i, data) in write.messages.iter().enumerate() {
-            if let Some((role, body)) = index_text(data) {
+        for (i, text) in indexed.iter().enumerate() {
+            if let Some((role, body)) = text {
                 insert.execute(params![
                     write.id,
                     (write.messages_from + i) as i64,
