@@ -24,7 +24,8 @@ static bool quiet(int fd) {
 bool assist_peek_action(int fd, struct assist_review *review) {
 	unsigned char bytes[69];
 	ssize_t n = recv(fd, bytes, sizeof(bytes), MSG_DONTWAIT | MSG_PEEK | MSG_TRUNC);
-	if (n == 33 && !memcmp(bytes, "MAG1", 4) && bytes[28] <= ASSIST_KEY) {
+	if (n == 33 && !memcmp(bytes, "MAG1", 4) &&
+			(bytes[28] <= ASSIST_KEY || bytes[28] == ASSIST_HORIZONTAL_SCROLL)) {
 		review->action = bytes[28];
 		if (review->action == ASSIST_KEY) {
 			review->key = read_be(bytes + 29, 4);

@@ -18,6 +18,8 @@ pub use macos::{Desktop, checked_controls};
 mod x11;
 #[cfg(target_os = "linux")]
 pub use x11::Desktop;
+#[cfg(target_os = "linux")]
+pub(crate) use x11::NumberOverlay;
 #[cfg(all(target_os = "linux", feature = "desktop"))]
 pub(crate) use x11::overlay_window;
 
@@ -74,6 +76,13 @@ impl Snapshot {
             keyboard: 0,
             state: 0,
         }
+    }
+
+    pub(super) fn same_input_target(&self, other: &Self) -> bool {
+        self.window == other.window
+            && self.pid == other.pid
+            && (!cfg!(target_os = "linux")
+                || (self.epoch == other.epoch && self.keyboard == other.keyboard))
     }
 
     pub fn same_context(&self, other: &Self) -> bool {

@@ -29,13 +29,34 @@ unset DISPLAY WAYLAND_DISPLAY DBUS_SESSION_BUS_ADDRESS PIPEWIRE_CORE PIPEWIRE_CO
 pipewire >"$root/log" 2>&1 &
 server=$!
 cleanup() {
-    for pid in "${test_pid:-}" "${source_pid:-}" "${other_pid:-}" "$server"; do
+    for pid in "${test_pid:-}" "${source_pid:-}" "${other_pid:-}" "${tone_pid:-}" "${pulse_pid:-}" "$server"; do
         [[ -n $pid ]] || continue
         kill "$pid" 2>/dev/null || :
         wait "$pid" 2>/dev/null || :
     done
 }
 trap cleanup EXIT
+if [[ ${MAGE_TEST_CLIP:-} == 'webm mic' ]]; then
+    pulse=(/nix/store/*-alsa-plugins-*/lib/alsa-lib/libasound_module_pcm_pulse.so)
+    test -f "${pulse[0]}"
+    export ALSA_PLUGIN_DIR=${pulse[0]%/*} ALSA_CONFIG_PATH="$root/alsa.conf"
+    printf 'pcm.!default { type pulse }\nctl.!default { type pulse }\n' >"$ALSA_CONFIG_PATH"
+    export PULSE_SERVER="unix:$root/socket" PULSE_SINK=private PULSE_SOURCE=private.monitor PULSE_LATENCY_MSEC=40
+    pulseaudio -n --daemonize=no --exit-idle-time=-1 \
+        -L "module-native-protocol-unix socket=$root/socket auth-anonymous=1" \
+        -L 'module-null-sink sink_name=private rate=48000' >"$root/pulse.log" 2>&1 &
+    pulse_pid=$!
+    for _ in {1..100}; do [[ -S $root/socket ]] && break; kill -0 "$pulse_pid"; sleep .05; done
+    test -S "$root/socket"
+    pactl list short sources | awk '$2=="private.monitor" {found=1} END {exit !found}'
+    export MAGE_TEST_VIRTUAL_AUDIO=1
+    ffmpeg -v error -f lavfi -i sine=frequency=500:duration=15 -f s16le -ar 48000 -ac 1 "$root/tone.raw"
+    pacat --playback --rate=48000 --channels=1 --format=s16le --latency-msec=50 "$root/tone.raw" &
+    tone_pid=$!
+    # Warm the null sink before the two-second capture starts.
+    sleep 2
+    kill -0 "$tone_pid"
+fi
 for _ in {1..100}; do [[ -S $MAGE_TEST_PIPEWIRE_SOCKET ]] && break; kill -0 "$server"; sleep .05; done
 test -S "$MAGE_TEST_PIPEWIRE_SOCKET"
 source_node PrivateScreen &
@@ -124,6 +145,11 @@ if [[ ${2:-} == --observe ]]; then
         export MAGE_TEST_OBSERVE=$pattern
         check_format BGRx
     done
+    exit
+elif [[ ${2:-} == --record-mic ]]; then
+    media_class=Stream/Output/Video
+    export MAGE_TEST_CLIP='webm mic'
+    check_format BGRx
     exit
 elif [[ ${2:-} == --record ]]; then
     media_class=Stream/Output/Video

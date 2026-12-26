@@ -36,7 +36,7 @@ fn adaptive(
     };
     for c in controls.iter().filter(|c| c.visible) {
         // Secure controls must stop sharing, not merely disappear under a mask.
-        if c.secure {
+        if c.protected() {
             return Err("Cannot share a screen containing sensitive controls.");
         }
         // Names can be missing, and even a disabled field can display private data.
@@ -165,6 +165,8 @@ mod tests {
         assert!(check(&c).unwrap().is_none());
         c.name = "API_KEY: example".into();
         assert!(check(&c).unwrap().is_some());
+        c.name = "短信验证码".into();
+        assert!(check(&c).is_err());
         c.visible = false;
         assert!(check(&c).unwrap().is_none());
         c.visible = true;

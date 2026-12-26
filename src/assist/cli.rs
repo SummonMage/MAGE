@@ -9,10 +9,10 @@ mod hotkey;
 use serde_json::json;
 use tokio::sync::{mpsc, oneshot};
 
-const HELP: &str = "Usage: mage assist [--provider ID] [--model ID] [--json] [--control | --dry-run] [--] REQUEST...
-       mage assist [--json] [--control | --dry-run] [--lines]
+const HELP: &str = "Usage: mage assist [--provider ID] [--model ID] [--json] [--log] [--no-attachments] [--control | --dry-run] [--] REQUEST...
+       mage assist [--json] [--log] [--no-attachments] [--control | --dry-run] [--lines]
        mage assist [--json] --complete [PREFIX...]
-       mage assist [--json] --diagnostics
+       mage assist [--json] [--log] [--no-attachments] --diagnostics
        mage assist [--json] --follow LABEL PROMPT...  (Linux, serve text LABEL)
        mage assist [--json] --global-stop  (native Linux X11: Ctrl+Alt+Escape)
        mage assist [--json] --global-pause (native Linux X11: Ctrl+Alt+Pause)
@@ -22,12 +22,26 @@ const HELP: &str = "Usage: mage assist [--provider ID] [--model ID] [--json] [--
 Without arguments, read one request per line. Use - for one whole stdin request.
 With --control, stdin is one whole request unless --lines is explicit.
 --json (or --ndjson) emits newline-delimited JSON including requested results.
---slow moves the pointer slowly and pauses after input on native Linux X11.
+--log writes redacted JSON events to stderr. Requested results on stdout can be private.
+--no-attachments blocks planner screenshots (ask, visual follow and auto).
+It does not disable local capture or text-only follow-ups.
+--diagnostics reports local settings and capabilities without contacting a provider.
+Use 'provider models' with --control for reviewed model discovery without a screenshot.
+Use models check|install|remove vision|caption|planner|ocr|wav2vec to manage pinned local models.
+Use caption [QUESTION] for an offline, read-only screen description.
+Use local plan GOAL with --control for one reviewed, offline proposal.
+Use local auto GOAL for up to four separately reviewed, verified offline inputs.
+Use plan failures to inspect recent redacted planning stages in this session.
+--slow pauses after native input and slows pointer motion on X11.
+--max-steps N with --control lowers the request ceiling (1–16). Existing lower limits still apply.
+--timeout SECONDS cancels each request after 1–600 seconds, including approval time.
 --dry-run validates a single local action without opening a desktop or provider.
 --complete lists matching commands and options without executing a request.
 Inspect steps with 'inspect workflow NAME'. Use --control for 'edit workflow NAME JSON'.
 Use 'portal probe', 'portal stream' or 'portal guard' for Wayland checks.
-Use 'portal record 3' or 'portal record webm 3' to record a selected Wayland monitor.
+Use 'portal record 3' for a monitor or 'portal record window webm 3' for one window.
+With WebM and audio, add 'mic' or 'system SERIAL' before the seconds to review audio.
+SERIAL is a PipeWire Audio/Sink object.serial. System audio includes other applications.
 On Sway, 'portal bind X Y' checks a monitor-local target without sending input.
 Linux --control: sway click | sway scroll N | sway text TEXT | sway drag DX DY | sway key CODE
 Set MAGE_SWAY_COMPOSITOR to the absolute compositor executable path.
@@ -51,28 +65,36 @@ pub(crate) const COMPLETIONS: &[&str] = &[
     "--help",
     "--json",
     "--lines",
+    "--log",
+    "--max-steps",
+    "--timeout",
     "--model",
     "--ndjson",
+    "--no-attachments",
     "--provider",
-    #[cfg(target_os = "linux")]
     "--slow",
     "ask",
     "auto",
     #[cfg(feature = "assist-ocr")]
     "classify",
+    #[cfg(feature = "assist-ocr")]
+    "caption",
     "click",
     "controls",
     #[cfg(unix)]
     "delete recording",
     "display",
     "displays",
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     "drag",
+    "dry run workflow",
+    "dry-run workflow",
     #[cfg(feature = "assist-audio")]
     "duplex",
     "edit workflow",
     "follow text",
     "help",
+    "hide numbers",
     "inspect workflow",
     "label",
     #[cfg(unix)]
@@ -81,11 +103,15 @@ pub(crate) const COMPLETIONS: &[&str] = &[
     "list workflows",
     #[cfg(feature = "assist-audio")]
     "listen",
+    #[cfg(feature = "assist-ocr")]
+    "local auto",
+    #[cfg(feature = "assist-ocr")]
+    "local plan",
     #[cfg(feature = "assist-audio")]
     "narrate",
     "observe",
     "open",
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     "paste",
     "pause",
     "point",
@@ -97,11 +123,26 @@ pub(crate) const COMPLETIONS: &[&str] = &[
     "portal probe",
     #[cfg(target_os = "linux")]
     "portal record",
+    #[cfg(target_os = "linux")]
+    "portal record window",
     #[cfg(all(target_os = "linux", feature = "assist-webm"))]
     "portal record webm",
+    #[cfg(all(target_os = "linux", feature = "assist-webm", feature = "assist-audio"))]
+    "portal record webm mic",
+    #[cfg(all(target_os = "linux", feature = "assist-webm", feature = "assist-audio"))]
+    "portal record webm system",
+    #[cfg(all(target_os = "linux", feature = "assist-webm"))]
+    "portal record window webm",
+    #[cfg(all(target_os = "linux", feature = "assist-webm", feature = "assist-audio"))]
+    "portal record window webm mic",
+    #[cfg(all(target_os = "linux", feature = "assist-webm", feature = "assist-audio"))]
+    "portal record window webm system",
     #[cfg(target_os = "linux")]
     "portal stream",
     "press",
+    "preview workflow",
+    "provider models",
+    "plan failures",
     "record",
     #[cfg(feature = "assist-webm")]
     "record webm",
@@ -144,10 +185,21 @@ fn complete(out: &mut impl Write, prefix: &str, json: bool) -> io::Result<()> {
 }
 
 // The CLI runs one invocation per process, including all requests in --lines mode.
-#[cfg(target_os = "linux")]
+static NO_ATTACHMENTS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+static LOG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+pub(super) fn attachments_disabled() -> bool {
+    NO_ATTACHMENTS.get().copied().unwrap_or(false)
+}
+
+static STEP_CEILING: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+
+pub(super) fn step_limit(default: usize) -> usize {
+    STEP_CEILING.get().copied().unwrap_or(default).min(default)
+}
+
 static SLOW: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 
-#[cfg(target_os = "linux")]
 pub(super) fn slow() -> bool {
     SLOW.get().copied().unwrap_or(false)
 }
@@ -157,6 +209,8 @@ struct Options {
     #[cfg(target_os = "linux")]
     show: bool,
     slow: bool,
+    max_steps: Option<usize>,
+    timeout: Option<std::time::Duration>,
     selection: super::planner::Selection,
     diagnostics: bool,
     #[cfg(target_os = "linux")]
@@ -164,6 +218,7 @@ struct Options {
     #[cfg(target_os = "linux")]
     follow: Option<(String, String)>,
     json: bool,
+    no_attachments: bool,
     control: bool,
     dry_run: bool,
     lines: bool,
@@ -177,10 +232,47 @@ fn parse(args: Vec<String>) -> Result<Option<Options>, &'static str> {
     while let Some(arg) = args.peek() {
         match arg.as_str() {
             "--json" | "--ndjson" => options.json = true,
+            "--log" => {
+                let _ = LOG.set(true);
+            }
+            "--no-attachments" => options.no_attachments = true,
             "--lines" => options.lines = true,
             "--control" => options.control = true,
             "--dry-run" => options.dry_run = true,
-            #[cfg(target_os = "linux")]
+            flag if flag == "--timeout" || flag.starts_with("--timeout=") => {
+                let option = args.next().unwrap();
+                let seconds = option
+                    .strip_prefix("--timeout=")
+                    .map(str::to_owned)
+                    .or_else(|| args.next())
+                    .filter(|text| text.bytes().all(|c| c.is_ascii_digit()))
+                    .and_then(|text| text.parse::<u64>().ok())
+                    .filter(|n| (1..=600).contains(n))
+                    .ok_or("Expected --timeout between 1 and 600 seconds.")?;
+                if options
+                    .timeout
+                    .replace(std::time::Duration::from_secs(seconds))
+                    .is_some()
+                {
+                    return Err("Specify --timeout only once.");
+                }
+                continue;
+            }
+            flag if flag == "--max-steps" || flag.starts_with("--max-steps=") => {
+                let option = args.next().unwrap();
+                let count = option
+                    .strip_prefix("--max-steps=")
+                    .map(str::to_owned)
+                    .or_else(|| args.next())
+                    .filter(|text| text.bytes().all(|c| c.is_ascii_digit()))
+                    .and_then(|text| text.parse::<usize>().ok())
+                    .filter(|n| (1..=16).contains(n))
+                    .ok_or("Expected --max-steps between 1 and 16.")?;
+                if options.max_steps.replace(count).is_some() {
+                    return Err("Specify --max-steps only once.");
+                }
+                continue;
+            }
             "--slow" => options.slow = true,
             flag if matches!(flag.split('=').next(), Some("--provider" | "--model")) => {
                 let option = args.next().unwrap();
@@ -208,8 +300,13 @@ fn parse(args: Vec<String>) -> Result<Option<Options>, &'static str> {
             }
             #[cfg(target_os = "linux")]
             "--follow" => {
-                if options.lines || options.control || options.dry_run || options.slow {
-                    return Err("--follow accepts only --json or --ndjson before it.");
+                if options.lines
+                    || options.control
+                    || options.dry_run
+                    || options.slow
+                    || options.max_steps.is_some()
+                {
+                    return Err("--follow cannot be combined with request modes.");
                 }
                 args.next();
                 let label = args.next().ok_or("Expected a session label.")?;
@@ -222,7 +319,8 @@ fn parse(args: Vec<String>) -> Result<Option<Options>, &'static str> {
             }
             #[cfg(target_os = "linux")]
             "--show" => {
-                if options.lines
+                if options.max_steps.is_some()
+                    || options.lines
                     || options.control
                     || options.dry_run
                     || options.slow
@@ -230,19 +328,22 @@ fn parse(args: Vec<String>) -> Result<Option<Options>, &'static str> {
                     || options.selection.model.is_some()
                     || args.nth(1).is_some()
                 {
-                    return Err("--show accepts only --json or --ndjson before it.");
+                    return Err("--show cannot be combined with request options or arguments.");
                 }
                 options.show = true;
                 return Ok(Some(options));
             }
             "--diagnostics" => {
-                if options.lines
+                if options.max_steps.is_some()
+                    || options.lines
                     || options.control
                     || options.dry_run
                     || options.slow
                     || args.nth(1).is_some()
                 {
-                    return Err("--diagnostics accepts only --json or --ndjson before it.");
+                    return Err(
+                        "--diagnostics cannot be combined with request modes or arguments.",
+                    );
                 }
                 options.diagnostics = true;
                 return Ok(Some(options));
@@ -254,7 +355,8 @@ fn parse(args: Vec<String>) -> Result<Option<Options>, &'static str> {
                 } else {
                     hotkey::Shortcut::Stop
                 };
-                if options.lines
+                if options.max_steps.is_some()
+                    || options.lines
                     || options.control
                     || options.dry_run
                     || options.slow
@@ -262,14 +364,19 @@ fn parse(args: Vec<String>) -> Result<Option<Options>, &'static str> {
                     || options.selection.model.is_some()
                     || args.nth(1).is_some()
                 {
-                    return Err("Global shortcuts accept only --json or --ndjson before them.");
+                    return Err("Global shortcuts cannot be combined with request modes.");
                 }
                 options.shortcut = Some(shortcut);
                 return Ok(Some(options));
             }
             "--complete" => {
-                if options.lines || options.control || options.dry_run || options.slow {
-                    return Err("--complete accepts only --json or --ndjson before it.");
+                if options.lines
+                    || options.control
+                    || options.dry_run
+                    || options.slow
+                    || options.max_steps.is_some()
+                {
+                    return Err("--complete cannot be combined with request modes.");
                 }
                 options.completion = Some(args.skip(1).collect::<Vec<_>>().join(" "));
                 return Ok(Some(options));
@@ -300,11 +407,37 @@ fn parse(args: Vec<String>) -> Result<Option<Options>, &'static str> {
     if options.control && options.dry_run {
         return Err("--dry-run cannot be combined with --control.");
     }
+    if options.max_steps.is_some() && !options.control {
+        return Err("--max-steps requires --control.");
+    }
+    if options.slow && !options.control {
+        return Err("--slow requires --control.");
+    }
     Ok(Some(options))
 }
 
+// Preserve tabs and newlines in human output. Apply this after JSON serialization
+// so a terminal can safely display NDJSON without changing the decoded text.
+fn printable(text: &str) -> std::borrow::Cow<'_, str> {
+    use std::fmt::Write;
+    static HIDDEN: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let hidden = HIDDEN.get_or_init(|| regex::Regex::new(r"[\p{C}\p{Zl}\p{Zp}--[\n\t]]").unwrap());
+    hidden.replace_all(text, |m: &regex::Captures<'_>| {
+        let mut escaped = String::new();
+        for unit in m[0].encode_utf16() {
+            write!(escaped, "\\u{unit:04x}").unwrap();
+        }
+        escaped
+    })
+}
+
 fn event(out: &mut impl Write, kind: &str, message: &str) -> io::Result<()> {
-    writeln!(out, "{}", json!({"type": kind, "message": message}))?;
+    let mut record = json!({"type": kind, "message": message});
+    // OpenSky clients read text, while existing MAGE clients read message.
+    if matches!(kind, "status" | "done") {
+        record["text"] = json!(message);
+    }
+    writeln!(out, "{}", printable(&record.to_string()))?;
     out.flush()
 }
 
@@ -320,12 +453,43 @@ enum Failure {
     RuntimeFailed,
     SignalFailed,
     PlannerSettings,
+    AttachmentsDisabled,
+    ControlRequired,
+    FeatureUnavailable,
+    ReviewDeclined,
+    SessionRequired,
     RequestFailed,
     Busy,
     Paused,
     StopFailed,
     WorkerStopped,
+    TimedOut,
     Interrupted,
+}
+
+// Progress, review cards and even failure messages can contain private text.
+// Use a closed set of events that cannot carry any of those strings.
+#[derive(serde::Serialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+enum LogEvent {
+    Start,
+    Request,
+    Progress,
+    Review,
+    Decision { approved: bool },
+    Done,
+    Error { code: Failure, exit_code: i32 },
+    Exit { exit_code: i32 },
+}
+
+fn logging() -> bool {
+    LOG.get().copied().unwrap_or(false)
+}
+
+fn log(event: LogEvent) {
+    if logging() {
+        let _ = writeln!(io::stderr().lock(), "{}", json!(event));
+    }
 }
 
 fn error(json: bool, code: Failure, message: &str) -> i32 {
@@ -339,11 +503,19 @@ fn error(json: bool, code: Failure, message: &str) -> i32 {
         Failure::Interrupted => 130,
         _ => 1,
     };
+    report_error(json, code, message, exit)
+}
+
+fn report_error(json: bool, code: Failure, message: &str, exit: i32) -> i32 {
+    log(LogEvent::Error {
+        code,
+        exit_code: exit,
+    });
     if json {
         let record = json!({"type": "error", "code": code, "exit_code": exit, "message": message});
-        let _ = writeln!(io::stdout().lock(), "{record}");
-    } else {
-        eprintln!("mage assist: {message}");
+        let _ = writeln!(io::stdout().lock(), "{}", printable(&record.to_string()));
+    } else if !logging() {
+        eprintln!("mage assist: {}", printable(message));
     }
     exit
 }
@@ -374,7 +546,10 @@ fn approved(answer: &[u8], challenge: &str) -> bool {
 
 // Never read an approval from stdin, even when stdin happens to be a terminal.
 // A fresh challenge also prevents queued input from approving the next request.
-fn review(tty: File, summary: String) -> bool {
+fn review(tty: File, summary: String, guard: &super::RequestGuard) -> bool {
+    if !review_active(guard) {
+        return false;
+    }
     #[cfg(any(unix, windows))]
     {
         #[cfg(unix)]
@@ -382,7 +557,7 @@ fn review(tty: File, summary: String) -> bool {
         #[cfg(unix)]
         let mut tty = tty;
         let mut card = format!("\nReview: {}\n", summary.escape_debug());
-        if let Some(png) = super::preview() {
+        if let Some(png) = guard.review_preview() {
             let Ok(preview) = image::load_from_memory(&png) else {
                 return false;
             };
@@ -396,7 +571,7 @@ fn review(tty: File, summary: String) -> bool {
         let challenge = format!("yes {}", &uuid::Uuid::new_v4().simple().to_string()[..6]);
         #[cfg(windows)]
         {
-            console::approve(tty, &card, &challenge)
+            console::approve(tty, &card, &challenge, guard)
         }
         #[cfg(unix)]
         {
@@ -416,13 +591,13 @@ fn review(tty: File, summary: String) -> bool {
             };
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
             loop {
-                if super::check().is_err() || std::time::Instant::now() >= deadline {
+                if !review_active(guard) || std::time::Instant::now() >= deadline {
                     return false;
                 }
                 // SAFETY: fd describes one live, exclusively borrowed pollfd for this call.
                 match unsafe { libc::poll(&mut fd, 1, 50) } {
                     0 => continue,
-                    1 if fd.revents == libc::POLLIN => break,
+                    1 if fd.revents == libc::POLLIN && review_active(guard) => break,
                     _ => return false,
                 }
             }
@@ -430,13 +605,32 @@ fn review(tty: File, summary: String) -> bool {
             tty.read(&mut answer)
                 .is_ok_and(|len| approved(&answer[..len], &challenge))
                 && std::time::Instant::now() < deadline
-                && super::check().is_ok()
+                && review_active(guard)
         }
     }
     #[cfg(not(any(unix, windows)))]
     {
         let _ = (tty, summary);
         false
+    }
+}
+
+fn review_active(guard: &super::RequestGuard) -> bool {
+    !guard.closed.load(std::sync::atomic::Ordering::Acquire) && super::check().is_ok()
+}
+
+// Never let a previous request consume input meant for the next line.
+struct ReviewReader {
+    guard: std::sync::Arc<super::RequestGuard>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for ReviewReader {
+    fn drop(&mut self) {
+        if let Some(thread) = self.thread.take() {
+            self.guard.close();
+            let _ = thread.join();
+        }
     }
 }
 
@@ -463,29 +657,37 @@ impl Updates {
 
 const MAX_REQUEST: usize = 64 * 1024;
 
-fn read_request(reader: impl io::BufRead, lines: bool) -> io::Result<Option<String>> {
+#[derive(Debug)]
+enum InputError {
+    TooLong,
+    Read,
+}
+
+fn read_request(reader: impl io::BufRead, lines: bool) -> Result<Option<String>, InputError> {
     use io::BufRead;
     let mut text = String::new();
     let mut bounded = reader.take((MAX_REQUEST + 1) as u64);
-    let n = if lines {
-        bounded.read_line(&mut text)?
+    let result = if lines {
+        bounded.read_line(&mut text)
     } else {
-        bounded.read_to_string(&mut text)?
+        bounded.read_to_string(&mut text)
     };
-    if n > MAX_REQUEST {
-        return Err(io::Error::other("Assist request exceeds 64 KiB."));
+    // The byte limit can split a UTF-8 character in an oversized request.
+    if bounded.limit() == 0 {
+        return Err(InputError::TooLong);
     }
+    let n = result.map_err(|_| InputError::Read)?;
     Ok((n != 0 || !lines).then_some(text))
 }
 
 // Do not use Tokio's blocking pool for terminal reads. Its runtime would wait
 // for another line before exiting on Ctrl+C.
-async fn input(lines: bool) -> io::Result<Option<String>> {
+async fn input(lines: bool) -> Result<Option<String>, InputError> {
     let (tx, rx) = oneshot::channel();
     std::thread::spawn(move || {
         let _ = tx.send(read_request(io::stdin().lock(), lines));
     });
-    rx.await.map_err(|_| io::Error::other("Input stopped."))?
+    rx.await.map_err(|_| InputError::Read)?
 }
 
 fn completed(out: &mut impl Write, message: &str) -> io::Result<()> {
@@ -493,9 +695,18 @@ fn completed(out: &mut impl Write, message: &str) -> io::Result<()> {
     event(out, "done", message)
 }
 
+fn output(json: bool, message: &str) -> io::Result<()> {
+    let mut out = io::stdout().lock();
+    if json {
+        completed(&mut out, message)
+    } else {
+        writeln!(out, "{}", printable(message))
+    }
+}
+
 fn finish(out: &mut impl Write, reply: super::Response) -> io::Result<()> {
     if let Some(metadata) = reply.metadata {
-        writeln!(out, "{}", json!(metadata))?;
+        writeln!(out, "{}", printable(&json!(metadata).to_string()))?;
     }
     completed(out, &reply.message)
 }
@@ -503,15 +714,7 @@ fn finish(out: &mut impl Write, reply: super::Response) -> io::Result<()> {
 fn stop_remote(json: bool) -> i32 {
     super::stop();
     match super::stop_remote() {
-        Ok(()) => {
-            let message = "Cancellation requested.";
-            if json {
-                i32::from(completed(&mut io::stdout(), message).is_err())
-            } else {
-                println!("{message}");
-                0
-            }
-        }
+        Ok(()) => i32::from(output(json, "Cancellation requested.").is_err()),
         Err(message) => error(
             json,
             Failure::StopFailed,
@@ -525,62 +728,110 @@ fn stop_remote(json: bool) -> i32 {
 }
 
 fn new_status(last: &mut Option<String>, message: &str) -> bool {
-    if last.as_deref() == Some(message) {
-        return false;
-    }
+    let continuation = last
+        .as_deref()
+        .is_some_and(|old| !old.is_empty() && message.starts_with(old));
     *last = Some(message.to_owned());
-    true
+    !continuation
 }
 
-async fn request(owner: String, text: String, tty: Option<File>, json: bool) -> i32 {
+async fn request(
+    owner: String,
+    text: String,
+    tty: Option<File>,
+    json: bool,
+    timeout: Option<std::time::Duration>,
+) -> i32 {
     if json && event(&mut io::stdout(), "status", "Processing request.").is_err() {
         return 1;
     }
     let (tx, mut rx) = mpsc::unbounded_channel();
+    let guard = std::sync::Arc::new(super::RequestGuard::default());
+    let mut reader = ReviewReader {
+        guard: guard.clone(),
+        thread: None,
+    };
+    let worker = guard.clone();
     std::thread::spawn(move || {
         let updates = Updates(tx);
         let result = super::request(
             owner,
             text,
-            &super::RequestGuard::default(),
+            &worker,
             |summary| updates.review(summary),
             |status| updates.progress(status),
         );
         let _ = updates.0.send(Update::Finished(result));
     });
+    let deadline = async {
+        match timeout {
+            Some(duration) => tokio::time::sleep(duration).await,
+            None => std::future::pending::<()>().await,
+        }
+    };
+    tokio::pin!(deadline);
     let mut last_status = None;
-    while let Some(update) = rx.recv().await {
+    loop {
+        let update = tokio::select! {
+            biased;
+            _ = &mut deadline => {
+                // Close just this admission. Do not race the next line against
+                // pending input cleanup, even if the timeout fell during review.
+                guard.close();
+                while let Some(update) = rx.recv().await {
+                    match update {
+                        Update::Review(_, answer) => { let _ = answer.send(false); }
+                        Update::Progress(_) => (),
+                        Update::Finished(_) => break,
+                    }
+                }
+                return error(json, Failure::TimedOut,
+                    "Request timed out. Check the target before trying again.");
+            }
+            update = rx.recv() => match update {
+                Some(update) => update,
+                None => break,
+            }
+        };
         match update {
             Update::Progress(message) => {
+                log(LogEvent::Progress);
                 if json {
                     if event(&mut io::stdout(), "status", &message).is_err() {
                         super::stop();
                         return 1;
                     }
-                } else if new_status(&mut last_status, &message) {
-                    eprintln!("{message}");
+                } else if !logging() && new_status(&mut last_status, &message) {
+                    eprintln!("{}", printable(&message));
                 }
             }
             Update::Review(summary, answer) => {
+                log(LogEvent::Review);
                 last_status = None;
                 if json && event(&mut io::stdout(), "action", "Review required.").is_err() {
                     let _ = answer.send(false);
                     return 1;
                 }
                 let Some(file) = tty.as_ref().and_then(|t| t.try_clone().ok()) else {
+                    log(LogEvent::Decision { approved: false });
                     let _ = answer.send(false);
                     continue;
                 };
-                std::thread::spawn(move || {
-                    let _ = answer.send(review(file, summary));
-                });
+                if let Some(previous) = reader.thread.take() {
+                    let _ = previous.join();
+                }
+                let admission = guard.clone();
+                reader.thread = Some(std::thread::spawn(move || {
+                    let approved = review(file, summary, &admission) && review_active(&admission);
+                    log(LogEvent::Decision { approved });
+                    let _ = answer.send(approved);
+                }));
             }
             Update::Finished(Ok(reply)) => {
                 if json {
                     return i32::from(finish(&mut io::stdout().lock(), reply).is_err());
                 }
-                println!("{}", reply.message);
-                return 0;
+                return i32::from(output(false, &reply.message).is_err());
             }
             Update::Finished(Err(message)) => {
                 #[cfg(target_os = "linux")]
@@ -588,9 +839,26 @@ async fn request(owner: String, text: String, tty: Option<File>, json: bool) -> 
                     return error(json, Failure::RequestFailed, &message);
                 }
                 let code = match message.as_str() {
-                    "Another Assist client owns the desktop."
-                    | "Another Assist task is active." => Failure::Busy,
+                    super::LEASE_BUSY | "Another Assist task is active." => Failure::Busy,
                     "Assist is paused. Use resume to start fresh." => Failure::Paused,
+                    "Planner attachments are disabled." => Failure::AttachmentsDisabled,
+                    "This command requires --control."
+                    | "Sway input requires interactive CLI --control." => Failure::ControlRequired,
+                    "Audio devices require the assist-audio feature."
+                    | "Model management requires the assist-ocr feature."
+                    | "Classification requires assist-ocr."
+                    | "Duplex requires assist-audio."
+                    | "Narration requires assist-audio and local-voice." => {
+                        Failure::FeatureUnavailable
+                    }
+                    "Microphone declined."
+                    | "Speech declined."
+                    | "Duplex voice declined."
+                    | "Live voice declined."
+                    | "Recording declined."
+                    | "Text session declined."
+                    | "Text sharing declined." => Failure::ReviewDeclined,
+                    "No active visual task. Start with ask." => Failure::SessionRequired,
                     // A missing provider must not mask an earlier control or capture refusal.
                     reason if super::planner::settings_error().as_deref() == Some(reason) => {
                         Failure::PlannerSettings
@@ -627,26 +895,29 @@ async fn session(mut options: Options) -> i32 {
     let mut exit = 0;
     loop {
         let text = match options.text.take() {
-            Some(text) => text,
-            None => match input(options.lines).await {
-                Ok(Some(text)) => text,
-                Ok(None) => return exit,
-                Err(_) => {
-                    return error(options.json, Failure::StdinFailed, "Could not read stdin.");
-                }
-            },
+            Some(text) if text.len() > MAX_REQUEST => Err(InputError::TooLong),
+            Some(text) => Ok(Some(text)),
+            None => input(options.lines).await,
         };
-        if text.len() > MAX_REQUEST {
-            return error(
-                options.json,
-                Failure::InvalidOptions,
-                "Request exceeds 64 KiB.",
-            );
-        }
+        let text = match text {
+            Ok(Some(text)) => text,
+            Ok(None) => return exit,
+            Err(InputError::Read) => {
+                return error(options.json, Failure::StdinFailed, "Could not read stdin.");
+            }
+            Err(InputError::TooLong) => {
+                return error(
+                    options.json,
+                    Failure::InvalidOptions,
+                    "Request exceeds 64 KiB.",
+                );
+            }
+        };
         let text = text.trim_end_matches(['\r', '\n']);
         if options.lines && text.trim().is_empty() {
             continue;
         }
+        log(LogEvent::Request);
         let code = if text.trim().is_empty() {
             error(
                 options.json,
@@ -656,12 +927,8 @@ async fn session(mut options: Options) -> i32 {
         } else if options.dry_run {
             match dry_run(text) {
                 Ok(message) => {
-                    if options.json {
-                        if completed(&mut io::stdout(), &message).is_err() {
-                            return 1;
-                        }
-                    } else {
-                        println!("{message}");
+                    if output(options.json, &message).is_err() {
+                        return 1;
                     }
                     0
                 }
@@ -686,10 +953,19 @@ async fn session(mut options: Options) -> i32 {
             } else {
                 None
             };
-            request(owner.clone(), text.to_owned(), tty, options.json).await
+            request(
+                owner.clone(),
+                text.to_owned(),
+                tty,
+                options.json,
+                options.timeout,
+            )
+            .await
         };
         if code != 0 {
             exit = code;
+        } else {
+            log(LogEvent::Done);
         }
         if !options.lines {
             return exit;
@@ -722,10 +998,17 @@ fn diagnostics(out: &mut impl Write, json: bool) -> io::Result<()> {
         report["recording"] = json!(super::record::status(&root));
         report
     };
+    let options = json!({
+        "attachments_disabled": attachments_disabled(),
+        "log": logging(),
+    });
     if json {
-        writeln!(out, "{}", json!({"type":"diagnostics", "report":report}))?;
+        let event = json!({"type":"diagnostics", "report":report, "options":options});
+        writeln!(out, "{event}")?;
         completed(out, "Local build and profile diagnostics.")
     } else {
+        let mut report = report;
+        report["options"] = options;
         writeln!(out, "{report:#}")
     }
 }
@@ -734,38 +1017,52 @@ pub fn run(args: Vec<String>) -> i32 {
     let json = args
         .iter()
         .any(|arg| matches!(arg.as_str(), "--json" | "--ndjson"));
-    let mut options = match parse(args) {
-        Ok(Some(options)) => options,
-        Ok(None) => {
-            if json {
-                return i32::from(completed(&mut io::stdout(), HELP).is_err());
-            }
-            println!("{HELP}");
-            return 0;
-        }
-        Err(message) => return error(json, Failure::InvalidOptions, message),
+    let parsed = parse(args);
+    log(LogEvent::Start);
+    let exit_code = match parsed {
+        Ok(Some(options)) => run_options(options),
+        Ok(None) => i32::from(output(json, HELP).is_err()),
+        Err(message) => error(json, Failure::InvalidOptions, message),
     };
+    log(LogEvent::Exit { exit_code });
+    exit_code
+}
+
+fn run_options(mut options: Options) -> i32 {
     let json = options.json;
-    #[cfg(target_os = "linux")]
+    if options.timeout.is_some()
+        && (options.show
+            || options.diagnostics
+            || options.follow.is_some()
+            || options.dry_run
+            || options.completion.is_some()
+            || {
+                #[cfg(target_os = "linux")]
+                {
+                    options.shortcut.is_some()
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    false
+                }
+            })
+    {
+        return error(
+            json,
+            Failure::InvalidOptions,
+            "--timeout requires a live request.",
+        );
+    }
+    let _ = NO_ATTACHMENTS.set(options.no_attachments);
+    if let Some(max) = options.max_steps {
+        let _ = STEP_CEILING.set(max);
+    }
     let _ = SLOW.set(options.slow);
     if let Err(reason) = options.selection.install() {
         return error(json, Failure::InvalidOptions, reason);
     }
     if options.diagnostics {
         return i32::from(diagnostics(&mut io::stdout().lock(), json).is_err());
-    }
-    #[cfg(target_os = "linux")]
-    if options.show {
-        if !super::enabled() || super::show::request().is_err() {
-            return error(json, Failure::Busy, "No idle Assist window is available.");
-        }
-        if json {
-            return i32::from(
-                completed(&mut io::stdout().lock(), "Assist window requested.").is_err(),
-            );
-        }
-        println!("Assist window requested.");
-        return 0;
     }
     if let Some(prefix) = &options.completion {
         return i32::from(complete(&mut io::stdout().lock(), prefix, json).is_err());
@@ -782,14 +1079,18 @@ pub fn run(args: Vec<String>) -> i32 {
         return error(json, Failure::Disabled, "Desktop assistance is disabled.");
     }
     #[cfg(target_os = "linux")]
+    if options.show {
+        if super::show::request().is_err() {
+            return error(json, Failure::Busy, "No idle Assist window is available.");
+        }
+        return i32::from(output(json, "Assist window requested.").is_err());
+    }
+    #[cfg(target_os = "linux")]
     if let Some((label, prompt)) = options.follow {
         let root = crate::config::data_dir().join("assist");
         return match super::planner::continuity::request(&root, &label, &prompt) {
-            Ok(answer) if json => i32::from(completed(&mut io::stdout().lock(), &answer).is_err()),
-            Ok(answer) => {
-                println!("{}", answer.escape_debug());
-                0
-            }
+            Ok(answer) if json => i32::from(output(true, &answer).is_err()),
+            Ok(answer) => i32::from(output(false, &answer.escape_debug().to_string()).is_err()),
             Err(_) => error(
                 json,
                 Failure::RequestFailed,
@@ -822,12 +1123,11 @@ pub fn run(args: Vec<String>) -> i32 {
     runtime.block_on(async {
         tokio::select! {
             biased;
-            signal = tokio::signal::ctrl_c() => {
+            signal = shutdown_signal() => {
                 super::stop();
-                if signal.is_ok() {
-                    error(json, Failure::Interrupted, interrupted)
-                } else {
-                    error(json, Failure::SignalFailed, "Could not listen for interrupts.")
+                match signal {
+                    Ok(exit) => report_error(json, Failure::Interrupted, interrupted, exit),
+                    Err(_) => error(json, Failure::SignalFailed, "Could not listen for interrupts."),
                 }
             }
             code = session(options) => code,
@@ -835,17 +1135,50 @@ pub fn run(args: Vec<String>) -> i32 {
     })
 }
 
+async fn shutdown_signal() -> io::Result<i32> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut terminate = signal(SignalKind::terminate())?;
+        tokio::select! {
+            result = tokio::signal::ctrl_c() => result.map(|()| 130),
+            _ = terminate.recv() => Ok(143),
+        }
+    }
+    #[cfg(not(unix))]
+    tokio::signal::ctrl_c().await.map(|()| 130)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn terminal_suppresses_only_consecutive_duplicate_statuses() {
+    fn terminal_suppresses_duplicate_and_growing_statuses() {
         let mut last = None;
         assert!(new_status(&mut last, "Recording"));
         assert!(!new_status(&mut last, "Recording"));
+        assert!(!new_status(&mut last, "Recording one"));
+        assert!(new_status(&mut last, "Recording two"));
         assert!(new_status(&mut last, "Paused"));
         assert!(new_status(&mut last, "Recording"));
+    }
+
+    #[test]
+    fn terminal_escapes_control_and_format_characters_but_json_round_trips() {
+        let text = "안녕 🚀\n\t\r\x1b[2J\u{85}\u{202e}\u{2028}\u{e0001}";
+        assert_eq!(
+            printable(text),
+            "안녕 🚀\n\t\\u000d\\u001b[2J\\u0085\\u202e\\u2028\\udb40\\udc01"
+        );
+        let mut bytes = Vec::new();
+        completed(&mut bytes, text).unwrap();
+        let wire = String::from_utf8(bytes).unwrap();
+        assert_eq!(wire.lines().count(), 1);
+        assert!(wire.contains(r"\u0085\u202e\u2028\udb40\udc01"));
+        let value: serde_json::Value = serde_json::from_str(&wire).unwrap();
+        assert_eq!(value["text"], text);
+        assert_eq!(value["message"], text);
     }
 
     #[tokio::test]
@@ -922,7 +1255,7 @@ mod tests {
             events,
             [
                 json!({"type":"mark","space":"display_1000","display":2,"x":23.4,"y":98.0,"source":"accessibility"}),
-                json!({"type":"done","message":"Reviewed"})
+                json!({"type":"done","message":"Reviewed","text":"Reviewed"})
             ]
         );
     }
@@ -940,6 +1273,8 @@ mod tests {
             .collect();
         assert_eq!(events.len(), 2);
         assert_eq!(events[0]["type"], "status");
+        assert_eq!(events[0]["text"], "one\ntwo");
+        assert_eq!(events[0]["message"], events[0]["text"]);
         assert_eq!(events[1]["type"], "done");
         assert_eq!(events[1]["message"], "Mark: private label\nprivate screen");
     }

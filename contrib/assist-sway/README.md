@@ -1,8 +1,8 @@
 # Conditional input gate for Sway 1.12 / wlroots 0.20
 
 This patch adds a compositor-private dispatch path for **one reviewed action**:
-a primary click at the current pointer, a vertical wheel event (1–10 steps
-in either direction), a plain key pair, up to 32 lowercase ASCII letters,
+a primary click at the current pointer, a vertical or horizontal wheel event
+(1–10 steps in either direction), a plain key pair, up to 32 lowercase ASCII letters,
 digits or spaces, or a straight same-surface drag. The experimental portal
 is local to this compositor. It does not expose a Wayland global, a Sway IPC
 command or a general RemoteDesktop grant. Stock desktops remain unsupported.
@@ -104,7 +104,10 @@ PID, session path, screenshot hash or ordinary RemoteDesktop permission.
 `portal.c` listens at `$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY.mage` only with
 `MAGE_SWAY_CLIENT` set. Each `SOCK_SEQPACKET` connection carries one
 challenge (session, activity epoch, proposal) and one `MAG1` or `MAG2`
-proposal. The compositor resolves the target itself. The review is of the
+proposal. Horizontal scrolling uses a distinct `MAG1` action (5) that earlier
+builds reject. `key a` through `key z` and `key space` are single-character
+text proposals resolved on the active layout. Numeric key arguments remain
+evdev codes. The compositor resolves the target itself. The review is of the
 live display, not an earlier portal screenshot. `confirm.c` requires a
 freshly presented banner and physical approval. The socket cannot authorize
 input. Call

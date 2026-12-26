@@ -36,10 +36,10 @@ pub struct Rect {
     pub height: u32,
 }
 impl Rect {
-    fn right(self) -> i64 {
+    pub(super) fn right(self) -> i64 {
         i64::from(self.x) + i64::from(self.width)
     }
-    fn bottom(self) -> i64 {
+    pub(super) fn bottom(self) -> i64 {
         i64::from(self.y) + i64::from(self.height)
     }
     /// The last pixel must fit in desktop coordinates, not the exclusive edge.

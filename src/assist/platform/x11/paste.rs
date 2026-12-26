@@ -16,6 +16,11 @@ use x11rb::{
     wrapper::ConnectionExt as _,
 };
 
+pub(super) fn occupied(connection: &RustConnection) -> Result<bool> {
+    let selection = connection.intern_atom(false, b"CLIPBOARD")?.reply()?.atom;
+    Ok(connection.get_selection_owner(selection)?.reply()?.owner != NONE)
+}
+
 pub(super) struct Paste {
     conn: RustConnection,
     window: Window,

@@ -19,7 +19,7 @@ test -x "$bin"
 mount -t tmpfs -o mode=1777 tmpfs /tmp/.X11-unix
 ip link set lo up
 umask 077
-for tool in Xvfb xdotool xwd magick tesseract; do
+for tool in Xvfb xdotool xclip xwd magick tesseract; do
     if ! command -v "$tool" >/dev/null; then
         for path in /nix/store/*/bin/"$tool"; do
             [[ -x $path ]] || continue
@@ -137,6 +137,34 @@ shot() {
     exit 1
 }
 shot normal '[a-z]{3}' 'Stop .Esc|Desktop command'
+# Read the selection through the private X server, not through OCR. Reset the
+# clipboard first so a missing selection cannot pass with an old copy.
+check_copy() {
+    printf sentinel | xclip -selection clipboard
+    xd key ctrl+c
+    for _ in {1..30}; do
+        if [[ $(timeout 2 xclip -selection clipboard -o) == "$1" ]]; then
+            echo "PASS: $2"
+            return
+        fi
+        sleep .05
+    done
+    echo "Unexpected clipboard after $2" >&2
+    exit 1
+}
+printf 'first\nprefixsuffix\nlast' | xclip -selection clipboard
+xd key ctrl+v
+sleep .3
+xd key Up Home Right Right Right Right Right Right shift+Home
+check_copy prefix 'Shift+Home in the middle line'
+xd key BackSpace ctrl+z
+check_copy prefix 'Ctrl+Z restores the text and backward selection'
+xd key Right shift+End
+check_copy suffix 'Shift+End in the middle line'
+xd type --delay 40 abc
+xd key ctrl+z ctrl+a
+check_copy $'first\nprefixsuffix\nlast' 'Ctrl+Z after typing over the selection'
+xd key BackSpace
 original_item=$(cat item)
 kill "$watcher"
 wait "$watcher" || :
@@ -250,7 +278,11 @@ xd type 'type private'
 xd key ctrl+shift+j
 shot preview 'character|type [0-9]'
 xd key ctrl+a BackSpace
-xd type 'transcribe 1'
+xd type 'Help'
+xd key Return
+shot spoken_help 'display N|press enter' 'Unsupported|not recognized'
+xd key ctrl+a BackSpace
+xd type 'Transcribe 1'
 xd key Return
 shot review 'Allow once|Deny'
 if "$bin" assist --show; then exit 1; fi

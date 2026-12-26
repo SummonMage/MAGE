@@ -76,6 +76,23 @@ impl Profile {
         assert_eq!(output.status.code(), Some(status), "{output:?}");
         String::from_utf8(output.stdout).unwrap()
     }
+
+    fn enabled() -> Self {
+        let profile = Self::new();
+        fs::write(
+            profile.0.join("config/config.toml"),
+            "[desktop]\nenabled = true\nbackend = \"assist\"\n",
+        )
+        .unwrap();
+        profile
+    }
+
+    fn refusal(&self, args: &[&str], reason: &str) {
+        let output = self.command().args(args).output().unwrap();
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(stderr.contains(reason), "{stderr}");
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -179,6 +196,8 @@ fn screen_geometry_matches_legacy_descriptions() {
                 "-screen",
                 "0",
                 "1024x768x24",
+                // Each CLI invocation disconnects before the next client opens.
+                "-noreset",
                 "-nolisten",
                 "tcp",
             ])
@@ -316,7 +335,7 @@ fn check_global_shortcut(profile: &Profile, display: &str, pause: bool) {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn slow_mode_does_not_grant_control_or_change_a_dry_run() {
+fn slow_mode_requires_explicit_control() {
     let profile = Profile::new();
     assert_eq!(profile.run(&["--complete", "--sl"], 0), "--slow\n");
     profile.run(&["--slow", "--diagnostics"], 2);
@@ -326,11 +345,9 @@ fn slow_mode_does_not_grant_control_or_change_a_dry_run() {
         "[desktop]\nenabled = true\nbackend = \"assist\"\n",
     )
     .unwrap();
-    profile.run(&["--slow", "type private"], 1);
-    assert_eq!(
-        profile.run(&["--slow", "--dry-run", "type private"], 0),
-        profile.run(&["--dry-run", "type private"], 0)
-    );
+    profile.run(&["--slow", "type private"], 2);
+    profile.run(&["--slow", "--dry-run", "type private"], 2);
+    profile.run(&["--dry-run", "type private"], 0);
 }
 
 #[test]
@@ -350,6 +367,8 @@ fn completions_are_local_and_errors_have_stable_codes() {
     for (request, status, code) in [
         ("--bogus", 2, "invalid_options"),
         ("help", 2, "disabled"),
+        #[cfg(target_os = "linux")]
+        ("--show", 2, "disabled"),
         ("stop", 1, "stop_failed"),
     ] {
         let output = profile.run(&["--json", request], status);
@@ -357,6 +376,62 @@ fn completions_are_local_and_errors_have_stable_codes() {
         assert_eq!(event["type"], "error");
         assert_eq!(event["code"], code);
         assert_eq!(event["exit_code"], status);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn show_without_a_listening_window_is_busy_when_enabled() {
+    let profile = Profile::enabled();
+    let output = profile.run(&["--ndjson", "--show"], 1);
+    let event: serde_json::Value = serde_json::from_str(&output).unwrap();
+    assert_eq!(event["type"], "error");
+    assert_eq!(event["code"], "busy");
+    assert_eq!(event["exit_code"], 1);
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn failed_terminal_and_json_writes_exit_one_without_panicking() {
+    let home = Profile::new();
+    for args in [&["--help"][..], &["--json", "--help"]] {
+        let sink = fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/full")
+            .unwrap();
+        let result = home.command().args(args).stdout(sink).output().unwrap();
+        assert_eq!(result.status.code(), Some(1), "{result:?}");
+        assert!(result.stderr.is_empty(), "{result:?}");
+    }
+}
+
+#[test]
+fn stdin_errors_report_one_sanitized_event_without_running_the_tail() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let profile = Profile::enabled();
+    for (input, code, status) in [
+        (&b""[..], "empty_request", 2),
+        (&b"private\xff\nkey home\n"[..], "stdin_failed", 1),
+    ] {
+        let mut child = profile
+            .command()
+            .args(["--json", "--dry-run", "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(input).unwrap();
+        let result = child.wait_with_output().unwrap();
+        assert_eq!(result.status.code(), Some(status), "{result:?}");
+        assert!(result.stderr.is_empty(), "{result:?}");
+        let event: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+        assert_eq!(event["type"], "error");
+        assert_eq!(event["code"], code);
+        assert_eq!(event["exit_code"], status);
+        assert!(!event.to_string().contains("private"));
     }
 }
 
@@ -442,6 +517,38 @@ fn implicit_stdin_stream_keeps_failures_and_dash_reads_one_payload() {
 }
 
 #[test]
+fn oversized_stdin_is_one_usage_error_and_never_runs_the_tail() {
+    let profile = Profile::new();
+    fs::write(
+        profile.0.join("config/config.toml"),
+        "[desktop]\nenabled = true\nbackend = \"assist\"\n",
+    )
+    .unwrap();
+    let path = profile.0.join("input");
+    // The extra byte read to detect overflow splits this UTF-8 character.
+    let oversized = format!("{}é\nhelp\n", "x".repeat(64 * 1024));
+    for (mode, input, status, code) in [
+        ("--lines", oversized.as_bytes(), 2, "invalid_options"),
+        ("-", oversized.as_bytes(), 2, "invalid_options"),
+        ("-", b"\xff".as_slice(), 1, "stdin_failed"),
+    ] {
+        fs::write(&path, input).unwrap();
+        let output = profile
+            .command()
+            .args(["--ndjson", mode])
+            .stdin(fs::File::open(&path).unwrap())
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(status), "{output:?}");
+        let event: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(event["type"], "error");
+        assert_eq!(event["code"], code);
+        assert_eq!(event["exit_code"], status);
+        assert!(!event["message"].as_str().unwrap().contains("xxxx"));
+    }
+}
+
+#[test]
 fn in_session_previews_route_the_whole_catalogue_without_a_planner() {
     use std::io::Write;
     use std::process::Stdio;
@@ -494,7 +601,15 @@ fn in_session_previews_route_the_whole_catalogue_without_a_planner() {
     let output = child.wait_with_output().unwrap();
     writer.join().unwrap();
     let events = String::from_utf8(output.stdout).unwrap();
-    assert_eq!(events.matches("Dry run only:").count(), 444);
+    assert_eq!(events.matches("\"type\":\"done\"").count(), 444);
+    for line in events.lines() {
+        let record: serde_json::Value = serde_json::from_str(line).unwrap();
+        if record["type"] == "done" {
+            let text = record["text"].as_str().unwrap();
+            assert!(text.starts_with("Dry run only:"));
+            assert_eq!(record["message"], record["text"]);
+        }
+    }
     assert_eq!(events.matches("\"type\":\"error\"").count(), 1);
     assert!(!events.contains("private"));
     assert_eq!(
@@ -684,6 +799,11 @@ fn logind_guard_requires_an_active_unlocked_session_on_a_private_bus() {
     #[zbus::interface(name = "org.freedesktop.login1.Session")]
     impl Seat {
         #[zbus(property)]
+        fn state(&self) -> &str {
+            "active"
+        }
+
+        #[zbus(property)]
         fn active(&self) -> bool {
             self.0.load(Ordering::SeqCst)
         }
@@ -791,6 +911,7 @@ fn concurrent_control_client_cannot_save_during_review() {
     for (signal, pause) in [
         (0, false),
         (libc::SIGINT, false),
+        (libc::SIGTERM, false),
         (libc::SIGSTOP, false),
         (libc::SIGSTOP, true),
     ] {
@@ -848,10 +969,13 @@ fn concurrent_control_client_cannot_save_during_review() {
         assert_eq!(terminal["type"], "error");
         assert!(resumed.elapsed() < std::time::Duration::from_secs(10));
         assert!(events.next().is_none());
-        assert_eq!(
-            owner.wait().unwrap().code(),
-            Some(if signal == libc::SIGINT { 130 } else { 1 })
-        );
+        let exit = match signal {
+            libc::SIGINT => 130,
+            libc::SIGTERM => 143,
+            _ => 1,
+        };
+        assert_eq!(terminal["exit_code"], exit);
+        assert_eq!(owner.wait().unwrap().code(), Some(exit));
 
         if pause {
             profile.run(&["list workflows"], 1);
@@ -873,6 +997,47 @@ fn concurrent_control_client_cannot_save_during_review() {
 impl Drop for Profile {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn number_requests_are_local_even_when_no_display_is_available() {
+    let profile = Profile::enabled();
+    for text in ["Hide the numbers!", "隐藏编号", "隱藏編號"] {
+        assert!(profile.run(&[text], 0).contains("Numbers hidden."));
+    }
+    for text in ["click number forty-eight", "點擊編號二", "Click 1."] {
+        profile.refusal(&[text], "Request show numbers first.");
+    }
+    for text in ["click 1 then scroll", "Click zero", "点击编号四十九"] {
+        profile.refusal(&[text], "Invalid selection.");
+    }
+}
+
+#[test]
+fn observed_workflow_previews_redact_inputs_without_allowing_replay() {
+    let profile = Profile::enabled();
+    let data = profile.0.join("data/assist");
+    fs::create_dir_all(&data).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&data, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    fs::write(
+        data.join("workflows.json"),
+        r#"{"version":1,"workflows":{"note":[{"act":{"action":"type","text":"{{body}}"}}]}}"#,
+    )
+    .unwrap();
+    for verb in ["dry-run", "dry run", "Preview"] {
+        let text = format!("{verb} workflow note with private_input");
+        let output = profile.run(&["--json", &text], 0);
+        assert!(output.contains("type [redacted]"), "{output}");
+        assert!(!output.contains("private_input"), "{output}");
+    }
+    for verb in ["run", "delete", "edit", "import", "save"] {
+        let text = format!("{verb} workflow note");
+        profile.refusal(&[&text], "requires --control");
     }
 }
 

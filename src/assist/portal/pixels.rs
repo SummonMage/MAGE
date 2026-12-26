@@ -414,6 +414,7 @@ pub(super) async fn receive_reviewed(
         remote,
         Duration::from_secs(5),
         Mode::First,
+        None,
         |frame| {
             image = Some(frame);
             Ok(PERIOD)
@@ -442,16 +443,113 @@ pub(super) fn diagnostic(error: &anyhow::Error) -> String {
     )
 }
 
+// Hold the first verified frame until PCM arrives. Negotiation time must not
+// turn into a silent video lead-in or extend the requested clip.
+#[derive(Default)]
+pub(super) struct AudioClock {
+    approved: tokio::sync::Notify,
+    video: std::cell::Cell<bool>,
+    video_ready: tokio::sync::Notify,
+    started: std::cell::Cell<Option<Instant>>,
+    audio_ready: tokio::sync::Notify,
+}
+
+impl AudioClock {
+    pub(super) fn allow_video(&self) {
+        self.approved.notify_one();
+    }
+
+    pub(super) async fn wait_for_review(&self) {
+        self.approved.notified().await;
+    }
+
+    #[cfg(feature = "assist-webm")]
+    pub(super) fn has_video(&self) -> bool {
+        self.video.get()
+    }
+
+    #[cfg(all(feature = "assist-webm", feature = "assist-audio"))]
+    pub(super) async fn wait_for_video(&self) {
+        self.video_ready.notified().await;
+    }
+
+    #[cfg(feature = "assist-webm")]
+    pub(super) fn start(&self) {
+        if self.started.get().is_none() {
+            self.started.set(Some(Instant::now()));
+            self.audio_ready.notify_one();
+        }
+    }
+
+    #[cfg(feature = "assist-webm")]
+    pub(super) fn expired(&self, duration: Duration) -> bool {
+        self.started
+            .get()
+            .is_some_and(|start| start.elapsed() >= duration)
+    }
+}
+
+#[cfg(all(feature = "assist-webm", feature = "assist-audio"))]
+pub(super) async fn microphone(
+    duration: Duration,
+    pcm: &mut Vec<i16>,
+    route: super::super::speak::settings::Route,
+    clock: &AudioClock,
+) -> Result<(), String> {
+    let seconds = u8::try_from(duration.as_secs()).map_err(|_| "Invalid microphone duration.")?;
+    let (tx, mut rx) = tokio::sync::mpsc::channel(32);
+    // Dropping the receiver on revocation or Stop also stops speech::stream.
+    let worker = tokio::task::spawn_blocking(move || {
+        if tx.is_closed() {
+            return Err("Recording stopped.".into());
+        }
+        super::super::check()?;
+        if super::super::speak::settings::input()? != route {
+            return Err("Microphone changed. Review it again.".into());
+        }
+        super::super::speech::stream(seconds, tx, route.id)
+    });
+    let expected = usize::from(seconds) * 24_000;
+    while let Some(frame) = rx.recv().await {
+        if clock.expired(duration) || frame.len() != 960 || pcm.len() >= expected {
+            return Err("Invalid microphone frame.".into());
+        }
+        clock.start();
+        pcm.extend(
+            frame
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .copied()
+                .map(i16::from_le_bytes),
+        );
+    }
+    worker.await.map_err(|_| "Microphone task failed.")??;
+    if pcm.len() != expected {
+        return Err("Incomplete microphone recording.".into());
+    }
+    Ok(())
+}
+
 pub(super) async fn receive_continuous(
     socket: OwnedFd,
     node: u32,
     remote: OwnedFd,
     duration: Duration,
+    clock: Option<&AudioClock>,
     deliver: impl FnMut(RgbaImage) -> Result<Duration>,
 ) -> Result<()> {
-    capture(socket, node, remote, duration, Mode::Continuous, deliver)
-        .await
-        .map(|_| ())
+    capture(
+        socket,
+        node,
+        remote,
+        duration,
+        Mode::Continuous,
+        clock,
+        deliver,
+    )
+    .await
+    .map(|_| ())
 }
 
 async fn capture(
@@ -460,6 +558,7 @@ async fn capture(
     remote: OwnedFd,
     duration: Duration,
     mode: Mode,
+    clock: Option<&AudioClock>,
     mut deliver: impl FnMut(RgbaImage) -> Result<Duration>,
 ) -> Result<(u64, u32)> {
     ensure!(
@@ -506,7 +605,10 @@ async fn capture(
         })
         .param_changed(move |stream, state, id, param| {
             if id == spa::param::ParamType::Format.as_raw() {
-                let failure = if !matches_layout(param, selected) {
+                let failure = if param.is_none() && state.borrow().negotiated {
+                    // PipeWire can clear Format before the registry reports removal.
+                    Some("the video stream lost its negotiated format")
+                } else if !matches_layout(param, selected) {
                     Some("the negotiated format does not match the selected layout")
                 } else if transform::configure(stream, selected).is_err() {
                     Some("could not configure video buffers")
@@ -565,7 +667,7 @@ async fn capture(
             &mut [Pod::from_bytes(&bytes).context("Malformed format.")?],
         )
         .context(CaptureFailure("could not connect the video stream"))?;
-    let deadline = Instant::now() + duration;
+    let initial = Instant::now();
     let first = tokio::sync::Notify::new();
     let mut failure = "the remote disconnected or capture stopped";
     super::authorization::retain(
@@ -590,6 +692,15 @@ async fn capture(
             if !pending {
                 return Ok(());
             }
+            if let Some(clock) = clock {
+                if !clock.video.replace(true) {
+                    clock.video_ready.notify_one();
+                }
+                if clock.started.get().is_none() {
+                    return Ok(());
+                }
+            }
+            let deadline = clock.and_then(|c| c.started.get()).unwrap_or(initial) + duration;
             let frame = state.borrow_mut().pending.take();
             if let Some(frame) = frame {
                 super::super::check()?;
@@ -618,6 +729,15 @@ async fn capture(
             Ok(())
         },
         async {
+            let deadline = if let Some(clock) = clock {
+                tokio::select! {
+                    _ = tokio::time::sleep_until((initial + Duration::from_secs(5)).into()) => return,
+                    _ = clock.audio_ready.notified() => (),
+                }
+                clock.started.get().unwrap_or(initial) + duration
+            } else {
+                initial + duration
+            };
             tokio::select! {
                 _ = tokio::time::sleep_until(deadline.into()) => (),
                 _ = first.notified() => (),
@@ -626,6 +746,10 @@ async fn capture(
     )
     .await
     .map_err(|_| CaptureFailure(failure))?;
+    ensure!(
+        clock.is_none_or(|c| c.started.get().is_some()),
+        "Audio startup timed out."
+    );
     if state.borrow().last.is_none() {
         let reason = if !matches!(check_source(stream.node_id()), Ok(true)) {
             "no verified link to the selected source before timeout"
@@ -862,6 +986,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(all(feature = "assist-webm", feature = "assist-audio"))]
     #[ignore = "Run tests/assist-pipewire.sh --record with assist-webm and FFmpeg."]
     fn private_recording() {
         use crate::assist::record::stream::Recording;
@@ -875,18 +1000,69 @@ mod tests {
             .unwrap();
         let format = std::env::var("MAGE_TEST_CLIP").unwrap();
         let mut clip = Recording::parse(&format!("{format} 2")).unwrap();
-        crate::runtime::block_on(receive_continuous(
-            socket.try_clone().unwrap().into(),
-            node,
-            socket.into(),
-            clip.duration(),
-            |frame| clip.push(frame).map(|_| PERIOD).map_err(anyhow::Error::msg),
-        ))
-        .unwrap();
+        let duration = clip.duration();
+        let mic = format == "webm mic";
+        let mut pcm = Vec::new();
+        crate::runtime::block_on(async {
+            let clock = AudioClock::default();
+            clock.allow_video();
+            let video = receive_continuous(
+                socket.try_clone().unwrap().into(),
+                node,
+                socket.into(),
+                duration,
+                mic.then_some(&clock),
+                |frame| {
+                    clip.push(frame).map_err(anyhow::Error::msg)?;
+                    Ok(PERIOD)
+                },
+            );
+            if mic {
+                assert_eq!(std::env::var("MAGE_TEST_VIRTUAL_AUDIO").as_deref(), Ok("1"));
+                assert_eq!(
+                    std::env::var("PULSE_SOURCE").as_deref(),
+                    Ok("private.monitor")
+                );
+                let route = crate::assist::speak::settings::input().unwrap();
+                let audio = async {
+                    clock.wait_for_video().await;
+                    microphone(duration, &mut pcm, route, &clock)
+                        .await
+                        .map_err(anyhow::Error::msg)
+                };
+                tokio::try_join!(video, audio).unwrap();
+            } else {
+                video.await.unwrap();
+            }
+        });
         let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
         std::fs::create_dir(&root).unwrap();
         let saving = Instant::now();
-        let file = clip.finish(&root, Ok(()), &|_| true).unwrap();
+        let file = clip
+            .finish_with_audio(&root, Ok(()), &|_| true, &pcm)
+            .unwrap();
+        if mic {
+            let sound = crate::procs::command("ffmpeg")
+                .args(["-v", "error", "-i"])
+                .arg(&file)
+                .args(["-map", "0:a:0", "-ar", "24000", "-f", "s16le", "-"])
+                .output()
+                .unwrap();
+            assert!(sound.status.success(), "{:?}", sound.stderr);
+            assert!(sound.stdout.len().abs_diff(96_000) < 1920);
+            assert!(
+                sound
+                    .stdout
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .any(|s| i16::from_le_bytes(*s).unsigned_abs() > 512)
+            );
+            eprintln!(
+                "Decoded {} samples from the virtual microphone.",
+                sound.stdout.len() / 2
+            );
+        }
         eprintln!("{format}: saved in {:?}", saving.elapsed());
         let decoded = crate::procs::command("ffmpeg")
             .args(["-v", "error", "-i"])
@@ -937,6 +1113,7 @@ mod tests {
             node,
             socket.into(),
             Duration::from_secs(60),
+            None,
             |image| {
                 observer.accept(image, |frame, _| {
                     assert_eq!(frame.dimensions(), (1920, 1080));
@@ -984,6 +1161,7 @@ mod tests {
             node,
             socket.into(),
             Duration::from_secs(5),
+            None,
             |frame| {
                 let rotated = std::env::var_os("MAGE_TEST_ROTATE").is_some();
                 assert_eq!(
@@ -1007,6 +1185,19 @@ mod tests {
         ));
         let correct = std::env::var_os("MAGE_TEST_WRONG_LINK").is_none();
         assert_eq!((black, white), (correct, correct), "{result:?}");
-        assert!(result.unwrap_err().to_string().contains("source lost"));
+        let error = result.unwrap_err();
+        // Depending on event ordering either the registry or the stream
+        // reports removal first. A timeout or an unrelated error must fail.
+        assert!(
+            matches!(
+                error.downcast_ref::<CaptureFailure>().map(|e| e.0),
+                Some(
+                    "the source or its link failed validation"
+                        | "the video stream disconnected"
+                        | "the video stream lost its negotiated format"
+                )
+            ),
+            "{error:#}"
+        );
     }
 }

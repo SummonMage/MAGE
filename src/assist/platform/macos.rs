@@ -21,7 +21,7 @@ use core_graphics::{
     color_space::CGColorSpace,
     context::CGContext,
     display::CGDisplay,
-    event::{CGEvent, CGEventType, CGMouseButton, EventField},
+    event::{CGEvent, CGEventFlags, CGEventType, CGMouseButton, EventField},
     event_source::{CGEventSource, CGEventSourceStateID},
     geometry::{CGPoint, CGRect, CGSize},
     image::CGImage,
@@ -37,6 +37,7 @@ use objc2::{
 use objc2_foundation::{NSArray, NSError};
 use std::{
     ffi::c_void,
+    hash::{DefaultHasher, Hash, Hasher},
     ptr,
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -283,7 +284,7 @@ fn tree(pid: u32) -> Result<Vec<Control>> {
 pub fn checked_controls(expected: &Snapshot) -> Result<Vec<Control>, String> {
     autoreleasepool(|_| {
         let controls = tree(expected.pid).map_err(error)?;
-        let (current, _) = evidence(Some(expected.display)).map_err(error)?;
+        let current = capture(Some(expected.display)).map_err(error)?;
         if !current.same_context(expected) {
             return Err("The focused window changed while reading accessibility controls.".into());
         }
@@ -434,29 +435,33 @@ fn source() -> Result<CGEventSource> {
         .map_err(|_| anyhow::anyhow!("cannot create event source"))
 }
 
-fn state() -> Result<((i32, i32), u64)> {
+fn input_counter(source: CGEventSourceStateID) -> Result<u64> {
+    let id = source as i32;
     unsafe {
-        let event =
-            CGEvent::new(source()?).map_err(|_| anyhow::anyhow!("cannot locate pointer"))?;
-        let p = event.location();
-        ensure!(p.x.is_finite() && p.y.is_finite(), "invalid pointer");
         ensure!(
-            CGEventSourceFlagsState(0) & 0xffff0000 == 0
-                && (0..32).all(|n| !CGEventSourceButtonState(0, n)),
+            CGEventSourceFlagsState(id) & 0xffff0000 == 0
+                && (0..32).all(|n| !CGEventSourceButtonState(id, n)),
             "release modifiers and mouse buttons"
         );
         // Include transitions, so moving away and back cannot restore approval.
-        let counter = [1, 2, 3, 4, 5, 6, 7, 10, 11, 12, 22, 25, 26, 27]
+        Ok([1, 2, 3, 4, 5, 6, 7, 10, 11, 12, 22, 25, 26, 27]
             .into_iter()
-            .map(|kind| u64::from(CGEventSourceCounterForEventType(0, kind)))
-            .sum();
-        Ok(((p.x.floor() as i32, p.y.floor() as i32), counter))
+            .map(|kind| u64::from(CGEventSourceCounterForEventType(id, kind)))
+            .sum())
     }
+}
+
+fn state() -> Result<((i32, i32), u64)> {
+    let event = CGEvent::new(source()?).map_err(|_| anyhow::anyhow!("cannot locate pointer"))?;
+    let p = event.location();
+    ensure!(p.x.is_finite() && p.y.is_finite(), "invalid pointer");
+    let counter = input_counter(CGEventSourceStateID::CombinedSessionState)?;
+    Ok(((p.x.floor() as i32, p.y.floor() as i32), counter))
 }
 
 fn evidence(index: Option<usize>) -> Result<(Snapshot, Rect)> {
     grants()?;
-    let (pointer, keyboard) = state()?;
+    let (pointer, configure_events) = state()?;
     let screens = displays()?;
     let workspace = AnyClass::get(c"NSWorkspace").context("AppKit unavailable")?;
     let pid = unsafe {
@@ -489,7 +494,17 @@ fn evidence(index: Option<usize>) -> Result<(Snapshot, Rect)> {
     let focus_events = focused
         .as_ref()
         .map_or(0, |f| unsafe { CFHash(f.raw()) } as u64);
-    ensure!(state()? == (pointer, keyboard), "desktop input changed");
+    // Review may change the input counter, but never the AX keyboard target.
+    let mut keyboard = DefaultHasher::new();
+    (epoch, focus_events, focused.is_some()).hash(&mut keyboard);
+    if let Some(f) = &focused {
+        f.string("AXRole")?.hash(&mut keyboard);
+        f.string("AXSubrole")?.hash(&mut keyboard);
+    }
+    ensure!(
+        state()? == (pointer, configure_events),
+        "desktop input changed"
+    );
     Ok((
         Snapshot {
             image: RgbaImage::default(),
@@ -503,8 +518,8 @@ fn evidence(index: Option<usize>) -> Result<(Snapshot, Rect)> {
             focus: window,
             epoch,
             focus_events,
-            configure_events: 0,
-            keyboard,
+            configure_events,
+            keyboard: keyboard.finish(),
             state: 0,
         },
         b,
@@ -520,24 +535,89 @@ fn capture(index: Option<usize>) -> Result<Snapshot> {
     Ok(s)
 }
 
-fn key(text: &str) -> Option<u16> {
-    Some(match text.to_ascii_lowercase().as_str() {
+// Check printable shortcuts against the active layout without posting any input.
+fn shortcut_code(name: &str) -> Option<u16> {
+    unsafe extern "C" {
+        fn CGEventKeyboardGetUnicodeString(
+            event: *const c_void,
+            capacity: usize,
+            length: *mut usize,
+            characters: *mut u16,
+        );
+    }
+    let code = match name {
+        "a" => 0,
+        "f" => 3,
+        "c" => 8,
+        "b" => 11,
+        "t" => 17,
+        "=" => 24,
+        "-" => 27,
+        "0" => 29,
+        "]" => 30,
+        "u" => 32,
+        "[" => 33,
+        "i" => 34,
+        "l" => 37,
+        _ => return None,
+    };
+    let event = CGEvent::new_keyboard_event(source().ok()?, code, true).ok()?;
+    event.set_flags(CGEventFlags::empty());
+    let mut units = [0u16; 2];
+    let mut count = 0;
+    // SAFETY: The event and both writable buffers live through the synchronous call.
+    unsafe {
+        CGEventKeyboardGetUnicodeString(
+            event.as_ptr().cast(),
+            units.len(),
+            &mut count,
+            units.as_mut_ptr(),
+        );
+    }
+    (count == 1 && units[0] == u16::from(name.as_bytes()[0])).then_some(code)
+}
+
+fn key(text: &str) -> Option<(u16, CGEventFlags)> {
+    let text = text.to_ascii_lowercase();
+    let shift = CGEventFlags::CGEventFlagShift;
+    let command = CGEventFlags::CGEventFlagCommand;
+    let (name, flags) = match text.rsplit_once('+') {
+        None => (text.as_str(), CGEventFlags::empty()),
+        Some(("shift", name @ ("tab" | "home" | "end" | "left" | "right"))) => (name, shift),
+        Some(("primary", dir @ ("up" | "down" | "left" | "right"))) => (dir, command),
+        Some(("primary", name)) => return Some((shortcut_code(name)?, command)),
+        Some(("primary+shift", "t")) => return Some((shortcut_code("t")?, command | shift)),
+        Some(("primary+shift", dir @ ("left" | "right"))) => (dir, command | shift),
+        Some(("alt+shift", dir @ ("left" | "right"))) => {
+            (dir, CGEventFlags::CGEventFlagAlternate | shift)
+        }
+        Some(("ctrl", "tab")) => ("tab", CGEventFlags::CGEventFlagControl),
+        Some(("ctrl+shift", "tab")) => ("tab", CGEventFlags::CGEventFlagControl | shift),
+        _ => return None,
+    };
+    let code = match name {
         "enter" | "return" => 36,
         "tab" => 48,
         "space" => 49,
         "backspace" => 51,
         "escape" | "esc" => 53,
+        "home" => 115,
+        "end" => 119,
+        "pageup" => 116,
+        "pagedown" => 121,
+        "delete" => 117,
         "left" => 123,
         "right" => 124,
         "down" => 125,
         "up" => 126,
         _ => return None,
-    })
+    };
+    Some((code, flags))
 }
 
 fn supported(action: &Action) -> bool {
     match action {
-        Action::Type { text } => {
+        Action::Type { text } | Action::Paste { text } => {
             !text.is_empty()
                 && text.encode_utf16().count() <= 20
                 && !text.chars().any(char::is_control)
@@ -547,20 +627,43 @@ fn supported(action: &Action) -> bool {
         Action::Click { .. }
         | Action::DoubleClick { .. }
         | Action::RightClick { .. }
+        | Action::Drag { .. }
         | Action::Move { .. } => true,
         _ => false,
     }
 }
+
+fn position(s: &Snapshot, x: f64, y: f64) -> Result<(i32, i32)> {
+    let axis = |v: f64, size: u32, origin: i32| -> Result<i32> {
+        ensure!((0.0..=1000.0).contains(&v) && size > 0, "invalid position");
+        Ok(origin + ((v * f64::from(size) / 1000.).round() as u32).min(size - 1) as i32)
+    };
+    Ok((
+        axis(x, s.image.width(), s.origin.0)?,
+        axis(y, s.image.height(), s.origin.1)?,
+    ))
+}
+
+fn check_hit(s: &Snapshot, (x, y): (i32, i32)) -> Result<()> {
+    let target = hit(DesktopPx { x, y })?;
+    let (window, _) = ax_window(s.pid)?;
+    ensure!(
+        !target.secure()? && target.attr("AXWindow")?.is_some_and(|w| w == window.0),
+        "point not in focused window"
+    );
+    Ok(())
+}
+
 fn events(s: &Snapshot, a: &Action) -> Result<Vec<CGEvent>> {
     use Action::*;
     ensure!(supported(a), "unsupported input");
     let failed = |()| anyhow::anyhow!("cannot construct event");
     let (x, y) = match a {
-        Type { text } | Press { text } => {
+        Type { text } | Paste { text } | Press { text } => {
             let (_, focus) = ax_window(s.pid)?;
             let f = focus.context("no focused control")?;
-            let typing = matches!(a, Type { .. });
-            let code = if typing {
+            let typing = matches!(a, Type { .. } | Paste { .. });
+            let (code, flags) = if typing {
                 ensure!(
                     matches!(
                         f.string("AXRole")?.as_deref(),
@@ -568,7 +671,7 @@ fn events(s: &Snapshot, a: &Action) -> Result<Vec<CGEvent>> {
                     ),
                     "not a text field"
                 );
-                0
+                (0, CGEventFlags::empty())
             } else {
                 key(text).context("unsupported key")?
             };
@@ -576,6 +679,7 @@ fn events(s: &Snapshot, a: &Action) -> Result<Vec<CGEvent>> {
                 .into_iter()
                 .map(|down| {
                     let e = CGEvent::new_keyboard_event(source()?, code, down).map_err(failed)?;
+                    e.set_flags(flags);
                     if typing {
                         e.set_string(text);
                     }
@@ -589,26 +693,13 @@ fn events(s: &Snapshot, a: &Action) -> Result<Vec<CGEvent>> {
         }
         _ => anyhow::bail!("unsupported input"),
     };
-    let axis = |v: f64, size: u32, origin: i32| -> Result<i32> {
-        ensure!((0.0..=1000.0).contains(&v) && size > 0, "invalid position");
-        Ok(origin + ((v * f64::from(size) / 1000.).round() as u32).min(size - 1) as i32)
-    };
     let (x, y) = match (x, y) {
-        (Some(x), Some(y)) => (
-            axis(x, s.image.width(), s.origin.0)?,
-            axis(y, s.image.height(), s.origin.1)?,
-        ),
+        (Some(x), Some(y)) => position(s, x, y)?,
         (None, None) => s.pointer,
         _ => anyhow::bail!("incomplete position"),
     };
-    let p = DesktopPx { x, y };
+    check_hit(s, (x, y))?;
     let point = CGPoint::new(x.into(), y.into());
-    let target = hit(p)?;
-    let (window, _) = ax_window(s.pid)?;
-    ensure!(
-        !target.secure()? && target.attr("AXWindow")?.is_some_and(|w| w == window.0),
-        "point not in focused window"
-    );
     if let Scroll { delta, .. } = a {
         let event = CGEvent::new_scroll_event(source()?, 0, 1, *delta, 0, 0).map_err(failed)?;
         unsafe {
@@ -649,6 +740,84 @@ fn events(s: &Snapshot, a: &Action) -> Result<Vec<CGEvent>> {
     Ok(result)
 }
 
+// Always release in the original process at the last point actually sent.
+// Cleanup must not depend on a new allocation, permission check or AX query.
+struct DragRelease {
+    pid: i32,
+    up: CGEvent,
+}
+
+impl Drop for DragRelease {
+    fn drop(&mut self) {
+        self.up.post_to_pid(self.pid);
+    }
+}
+
+fn drag(
+    s: &Snapshot,
+    start: (i32, i32),
+    end: (i32, i32),
+    guard: impl Fn() -> Result<()>,
+) -> Result<()> {
+    use CGEventType::{LeftMouseDown, LeftMouseDragged, LeftMouseUp};
+
+    let span = start.0.abs_diff(end.0).max(start.1.abs_diff(end.1));
+    ensure!((4..=2048).contains(&span), "invalid drag length");
+    let steps = i32::try_from(span.div_ceil(12).max(2))?;
+    let point = |i: i32| {
+        let axis = |a: i32, b: i32| a + (b - a) * i / steps;
+        (axis(start.0, end.0), axis(start.1, end.1))
+    };
+    // Reject the whole path before pressing, even if only an intermediate
+    // point belongs to another window or a secure control.
+    for i in 0..=steps {
+        guard()?;
+        check_hit(s, point(i))?;
+    }
+
+    // Keep our PID-only events separate from the hardware state we monitor.
+    let source = CGEventSource::new(CGEventSourceStateID::Private)
+        .map_err(|_| anyhow::anyhow!("cannot create drag source"))?;
+    let mouse = |kind, (x, y): (i32, i32)| -> Result<CGEvent> {
+        let p = CGPoint::new(x.into(), y.into());
+        let event = CGEvent::new_mouse_event(source.clone(), kind, p, CGMouseButton::Left)
+            .map_err(|_| anyhow::anyhow!("cannot construct drag event"))?;
+        event.set_integer_value_field(EventField::MOUSE_EVENT_CLICK_STATE, 1);
+        Ok(event)
+    };
+    let pid = i32::try_from(s.pid)?;
+    let down = mouse(LeftMouseDown, start)?;
+    let up = mouse(LeftMouseUp, start)?;
+    check_hit(s, start)?;
+    guard()?;
+    let mut release = DragRelease { pid, up };
+    down.post_to_pid(pid);
+    for i in 1..=steps {
+        guard()?;
+        let previous = point(i - 1);
+        let next = point(i);
+        check_hit(s, previous)?;
+        check_hit(s, next)?;
+        let motion = mouse(LeftMouseDragged, next)?;
+        motion.set_integer_value_field(
+            EventField::MOUSE_EVENT_DELTA_X,
+            (next.0 - previous.0).into(),
+        );
+        motion.set_integer_value_field(
+            EventField::MOUSE_EVENT_DELTA_Y,
+            (next.1 - previous.1).into(),
+        );
+        let up = mouse(LeftMouseUp, next)?;
+        guard()?;
+        motion.post_to_pid(pid);
+        release.up = up;
+    }
+    check_hit(s, end)?;
+    guard()?;
+    drop(release);
+    Ok(())
+}
+
 pub struct Desktop;
 impl Desktop {
     pub fn connect() -> Result<Self, String> {
@@ -680,23 +849,39 @@ impl Desktop {
     fn apply(&self, s: &Snapshot, a: &Action, cancel: &AtomicBool) -> Result<()> {
         let started = std::time::Instant::now();
         ensure!(self.supports(a), "input permission or action unavailable");
-        ensure!(
-            capture(Some(s.display))? == *s,
-            "desktop changed before input"
-        );
+        let hardware = || input_counter(CGEventSourceStateID::HIDSystemState);
+        let initial = matches!(a, Action::Drag { .. })
+            .then(hardware)
+            .transpose()?;
+        let mut current = capture(Some(s.display))?;
+        ensure!(current == *s, "desktop changed before input");
+        // Compare metadata only after checking the captured pixels above.
+        current.image = RgbaImage::default();
+        let guard = || -> Result<()> {
+            ensure!(!cancel.load(Ordering::SeqCst), "cancelled");
+            let (e, b) = evidence(Some(s.display))?;
+            ensure!(
+                current == e && s.image.dimensions() == (b.width, b.height),
+                "target changed"
+            );
+            if let Some(counter) = initial {
+                ensure!(
+                    unsafe { CGPreflightPostEventAccess() },
+                    "input permission lost"
+                );
+                ensure!(hardware()? == counter, "physical input changed");
+            }
+            ensure!(
+                started.elapsed() < Duration::from_secs(2) && !cancel.load(Ordering::SeqCst),
+                "expired or cancelled"
+            );
+            Ok(())
+        };
+        if let Action::Drag { x, y, to_x, to_y } = a {
+            return drag(s, position(s, *x, *y)?, position(s, *to_x, *to_y)?, guard);
+        }
         let events = events(s, a)?;
-        let (e, b) = evidence(Some(s.display))?;
-        ensure!(
-            s.same_context(&e)
-                && e.pointer == s.pointer
-                && e.origin == s.origin
-                && s.image.dimensions() == (b.width, b.height),
-            "target changed"
-        );
-        ensure!(
-            started.elapsed() < Duration::from_secs(2) && !cancel.load(Ordering::SeqCst),
-            "expired or cancelled"
-        );
+        guard()?;
         // Never fall back to a global event tap. Keep each down/up pair together.
         for pair in events.chunks(2) {
             ensure!(!cancel.load(Ordering::SeqCst), "cancelled");
@@ -721,6 +906,10 @@ mod tests {
     #[test]
     fn reject_shortcuts_and_split_unicode() {
         assert!(key("cmd+w").is_none());
+        assert!(key("primary+w").is_none());
+        assert!(key("primary+q").is_none());
+        assert!(key("primary+tab").is_none());
+        assert_eq!(key("return"), key("Enter"));
         assert!(key("Enter").is_some());
         assert!(!supported(&Action::Type { text: "\n".into() }));
         assert!(!supported(&Action::Type {

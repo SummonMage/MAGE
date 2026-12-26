@@ -1,11 +1,25 @@
 #!/usr/bin/env bash
-# Check local Wav2Vec on a disposable PulseAudio monitor, not a microphone.
+# Check local audio on a disposable PulseAudio monitor, not a microphone.
 set -euo pipefail
+usage() {
+    echo "Usage: $0 MAGE_WITH_ASSIST_AUDIO_AND_OCR MODEL.rten SPEECH_WITH_PROJECT.wav" >&2
+    echo "       $0 --retake MAGE_CORE_TEST_BINARY" >&2
+    echo "       $0 --narrate MAGE_CORE_TEST_BINARY LATENCY_MS" >&2
+    exit 2
+}
+if [[ ${1:-} == --narrate ]]; then
+    [[ $# == 3 && -f $2 && -x $2 && $3 =~ ^[1-9][0-9]*$ ]] || usage
+    exec unshare -Urnm env -i PATH="$PATH" LD_LIBRARY_PATH="${LD_LIBRARY_PATH:-}" \
+        MAGE_VOICE_DIR="${MAGE_VOICE_DIR:-$HOME/.local/share/mage/voice}" \
+        MAGE_TEST_VIRTUAL_AUDIO=1 PULSE_LATENCY_MSEC="$3" bash "$0" --isolated "$(realpath "$2")"
+fi
 if [[ ${1:-} == --retake ]]; then
+    [[ $# == 2 && -f $2 && -x $2 ]] || usage
     exec unshare -Urnm env -i PATH="$PATH" LD_LIBRARY_PATH="${LD_LIBRARY_PATH:-}" \
         MAGE_TEST_RETAKE=1 bash "$0" --isolated "$(realpath "$2")"
 fi
 if [[ ${1:-} != --isolated ]]; then
+    [[ $# == 3 && -f $1 && -x $1 && -f $2 && -r $2 && -f $3 && -r $3 ]] || usage
     exec unshare -Urnm env -i PATH="$PATH" LD_LIBRARY_PATH="${LD_LIBRARY_PATH:-}" \
         bash "$0" --isolated "$(realpath "$1")" "$(realpath "$2")" "$(realpath "$3")"
 fi
@@ -19,7 +33,8 @@ printf '[desktop]\nenabled=true\nbackend="assist"\n' >config/config.toml
 pulse=(/nix/store/*-alsa-plugins-*/lib/alsa-lib/libasound_module_pcm_pulse.so)
 export ALSA_PLUGIN_DIR=${pulse[0]%/*} ALSA_CONFIG_PATH="$root/alsa.conf"
 printf 'pcm.!default { type pulse }\nctl.!default { type pulse }\n' >alsa.conf
-export PULSE_SERVER="unix:$root/socket" PULSE_SINK=private PULSE_SOURCE=private.monitor PULSE_LATENCY_MSEC=150
+export PULSE_SERVER="unix:$root/socket" PULSE_SINK=private PULSE_SOURCE=private.monitor
+export PULSE_LATENCY_MSEC=${PULSE_LATENCY_MSEC:-150}
 pulseaudio -n --daemonize=no --exit-idle-time=-1 -L "module-native-protocol-unix socket=$root/socket auth-anonymous=1" \
     -L 'module-null-sink sink_name=private rate=48000' >pulse.log 2>&1 &
 server=$!
@@ -31,6 +46,11 @@ warm=$!
 trap 'kill "$warm" "$server" 2>/dev/null || :; wait || :' EXIT
 sleep 2
 kill -0 "$warm"
+if [[ ${MAGE_TEST_VIRTUAL_AUDIO:-} == 1 ]]; then
+    "$2" --ignored --nocapture --exact assist::narrate::tests::offline_narration_reaches_virtual_microphone \
+        | rg '^test result: ok\. 1 passed; 0 failed;'
+    exit 0
+fi
 if [[ ${MAGE_TEST_RETAKE:-} == 1 ]]; then
     "$2" private_microphone_retake --ignored --nocapture | rg '1 passed; 0 failed'
     ip link set lo up
@@ -52,10 +72,21 @@ if pid==0:
     os.execv(binary,[binary,'assist','--control','transcribe 6'])
 out=b''
 player=None
+approved=False
 deadline=time.monotonic()+55
 try:
     while True:
-        assert select.select([fd],[],[],max(0,deadline-time.monotonic()))[0],out
+        remaining=deadline-time.monotonic()
+        assert remaining>0, out
+        # Keep reading the CLI while waiting for the model and microphone.
+        # A configuration error can end the session before a stream exists.
+        if approved and player is None:
+            if subprocess.check_output(['pactl','list','short','source-outputs']):
+                player=subprocess.Popen(['paplay',wav])
+            else:
+                remaining=min(.04,remaining)
+        if not select.select([fd],[],[],remaining)[0]:
+            continue
         try:
             data=os.read(fd,4096)
         except OSError:
@@ -63,13 +94,10 @@ try:
         if not data: break
         out+=data
         nonce=re.search(b"Type '(yes [0-9a-f]+)' to approve",out)
-        if nonce and player is None:
+        if nonce and not approved:
             assert b'microphone' in out.lower()
             os.write(fd,nonce[1]+b'\n')
-            while not subprocess.check_output(['pactl','list','short','source-outputs']):
-                assert time.monotonic()<deadline, 'No microphone stream before timeout'
-                time.sleep(.04)
-            player=subprocess.Popen(['paplay',wav])
+            approved=True
 finally:
     os.close(fd)
     status=os.waitpid(pid,0)[1]

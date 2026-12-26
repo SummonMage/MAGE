@@ -9,11 +9,11 @@ struct Queue {
 }
 
 impl Queue {
-    fn push(&self, samples: Vec<i16>, rate: usize) -> Result<(), String> {
+    fn push(&self, samples: Vec<i16>, rate: usize, gain: f32) -> Result<(), String> {
         if samples.len() > RATE * 6 {
             return Err("Live playback fell behind.".into());
         }
-        let converted: Vec<_> = resample(samples, rate).collect();
+        let converted: Vec<_> = resample(samples, rate).map(|v| v * gain).collect();
         let mut frames = self.frames.lock().map_err(|_| "Playback failed.")?;
         if frames.len() + converted.len() > rate * 6 {
             return Err("Live playback fell behind.".into());
@@ -36,7 +36,7 @@ impl Queue {
         if out.is_empty() {
             return;
         }
-        health.progress();
+        health.output_progress();
         if let Ok(mut frames) = self.frames.try_lock() {
             for frame in out.chunks_mut(channels) {
                 if health.failed() {
@@ -67,7 +67,8 @@ pub(in crate::assist) struct Playback {
 
 struct Route {
     host: cpal::Host,
-    id: cpal::DeviceId,
+    reviewed: settings::Route,
+    gain: f32,
     device: cpal::Device,
     config: cpal::StreamConfig,
     format: cpal::SampleFormat,
@@ -76,8 +77,8 @@ struct Route {
 impl Route {
     fn check(&self, health: &DeviceHealth) -> Result<(), String> {
         check_idle()?;
-        let current = self.host.default_output_device().and_then(|d| d.id().ok());
-        health.check_default("Live playback", &self.id, current)?;
+        let current = self.reviewed.current_id(&self.host, &self.device);
+        health.check_default("Live playback", &self.reviewed.id, current)?;
         check_idle()
     }
 
@@ -99,19 +100,16 @@ impl Route {
 }
 
 impl Playback {
-    pub(in crate::assist) fn open(expected: &cpal::DeviceId) -> Result<Self, String> {
+    pub(in crate::assist) fn open(expected: &Output) -> Result<Self, String> {
         let session = SESSION.try_lock().map_err(|_| "Speech is busy.")?;
         check_idle()?;
         let host = cpal::default_host();
-        let device = host
-            .default_output_device()
-            .ok_or("No default audio output.")?;
-        let id = device.id().map_err(|_| "Cannot identify audio output.")?;
-        if &id != expected {
-            return Err("Audio device changed. Review it again.".into());
+        if settings::live_output()? != *expected {
+            return Err("Speech settings changed. Review them again.".into());
         }
+        let device = expected.route.device(&host)?;
         let supported = device.default_output_config().map_err(|e| e.to_string())?;
-        let config = crate::assist::speech::stream_config(&supported);
+        let config = crate::assist::speech::output_config(&supported);
         let rate = config.sample_rate as usize;
         if !(8_000..=192_000).contains(&rate) || !(1..=8).contains(&config.channels) {
             return Err("Unsupported audio output configuration.".into());
@@ -119,7 +117,8 @@ impl Playback {
         let queue = Arc::new(Queue::default());
         let route = Route {
             host,
-            id,
+            reviewed: expected.route.clone(),
+            gain: f32::from(expected.volume) / 100.0,
             device,
             config,
             format: supported.sample_format(),
@@ -156,7 +155,7 @@ impl Playback {
 
     pub(in crate::assist) fn push(&self, samples: Vec<i16>) -> Result<(), String> {
         self.poll()?;
-        self.queue.push(samples, self.rate)
+        self.queue.push(samples, self.rate, self.route.gain)
     }
 
     pub(in crate::assist) fn playing(&self) -> Result<bool, String> {
@@ -188,7 +187,7 @@ fn output<T: cpal::SizedSample + cpal::FromSample<f32>>(
                 queue.render(&health, out, channels);
             }
         },
-        move |error| failed.output_error(error.kind(), &mut recovered),
+        move |error| failed.output_stream_error(error, &mut recovered),
         Some(Duration::from_secs(2)),
     )
 }
@@ -200,10 +199,10 @@ mod tests {
     #[test]
     fn six_second_queue_rejects_oversize_and_cumulative_overflow() {
         let queue = Queue::default();
-        assert!(queue.push(vec![1; RATE * 6 + 1], 48_000).is_err());
+        assert!(queue.push(vec![1; RATE * 6 + 1], 48_000, 1.0).is_err());
         assert!(queue.frames.lock().unwrap().is_empty());
-        queue.push(vec![1; RATE * 6], 48_000).unwrap();
-        assert!(queue.push(vec![1], 48_000).is_err());
+        queue.push(vec![1; RATE * 6], 48_000, 1.0).unwrap();
+        assert!(queue.push(vec![1], 48_000, 1.0).is_err());
         assert_eq!(queue.frames.lock().unwrap().len(), 48_000 * 6);
     }
 
@@ -266,7 +265,7 @@ mod tests {
     fn replacing_live_output_matches_uninterrupted_stereo_at_every_split() {
         let render = |split: usize| {
             let queue = Queue::default();
-            queue.push(vec![100, -200, 300, -400], 48_000).unwrap();
+            queue.push(vec![100, -200, 300, -400], 48_000, 1.0).unwrap();
             let mut active = Active::start(|_| Ok(()), |_| Ok(()), |_| Ok(())).unwrap();
             let mut out = [0.0_f32; 24];
             queue.render(&active.health, &mut out[..split], 2);

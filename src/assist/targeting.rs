@@ -4,7 +4,8 @@ use std::collections::HashSet;
 
 const MAX_NODES: usize = 4096;
 const MAX_TEXT: usize = 4096;
-const NUMBER_LIFETIME_MS: u64 = 20_000;
+pub(super) const NUMBER_LIFETIME_MS: u64 = 20_000;
+pub(super) const NUMBER_LIMIT: usize = 48;
 const MISSING: &str = "No matching visible target.";
 const AMBIGUOUS: &str = "More than one target matches.";
 const CHANGED: &str = "The desktop target changed. Request a new observation.";
@@ -24,13 +25,46 @@ pub struct Control {
     pub focused: bool,
 }
 impl Control {
-    fn candidate(&self) -> bool {
+    pub(super) fn protected(&self) -> bool {
+        self.secure || sensitive(&self.name)
+    }
+
+    fn matches_label(&self, name: &str) -> bool {
+        let label = normalized(&self.name);
+        if label == name {
+            return true;
+        }
+        let qualified = ["button ", "按钮", "按鈕"]
+            .into_iter()
+            .find_map(|prefix| name.strip_prefix(prefix))
+            .or_else(|| {
+                [" button", "按钮", "按鈕"]
+                    .into_iter()
+                    .find_map(|suffix| name.strip_suffix(suffix))
+            })
+            .map(str::trim)
+            .filter(|rest| !rest.is_empty());
+        match qualified {
+            Some(rest) => {
+                matches!(
+                    self.role.to_ascii_lowercase().as_str(),
+                    "button" | "push button" | "axbutton"
+                ) && label == rest
+            }
+            None => false,
+        }
+    }
+
+    fn observable(&self) -> bool {
         self.id != 0
             && self.visible
-            && self.enabled
             && self.actionable
-            && !self.secure
+            && !self.protected()
             && !self.role.trim().is_empty()
+    }
+
+    fn candidate(&self) -> bool {
+        self.enabled && self.observable()
     }
 }
 
@@ -58,6 +92,40 @@ fn normalized(text: &str) -> String {
         .join(" ")
         .to_lowercase()
 }
+// Some applications expose credential fields as ordinary text entries.
+pub(super) fn sensitive(text: &str) -> bool {
+    let label = normalized(text);
+    [
+        "password",
+        "passcode",
+        "security code",
+        "credit card",
+        "card number",
+        "cvv",
+        "one-time code",
+        "one time code",
+        "verification code",
+        "authentication required",
+        "authorize payment",
+        "recovery phrase",
+        "private key",
+        "unlock keyring",
+        "administrator privileges",
+        "密码",
+        "密碼",
+        "验证码",
+        "驗證碼",
+        "信用卡",
+        "私钥",
+        "私鑰",
+    ]
+    .iter()
+    .any(|s| label.contains(s))
+        || label
+            .split(|c: char| !c.is_alphanumeric())
+            .any(|word| matches!(word, "otp" | "pin"))
+}
+
 fn query(text: &str) -> Result<String, &'static str> {
     if text.len() > MAX_TEXT || text.trim().is_empty() {
         return Err("Provide a short, nonempty label.");
@@ -96,15 +164,19 @@ impl Snapshot {
         }
         Ok(())
     }
-    fn at(&self, p: DesktopPx) -> Result<&Control, &'static str> {
+    fn covering(&self, p: DesktopPx) -> Result<&Control, &'static str> {
         // A disabled or secure control must not allow a click through to a control underneath.
         unique(
             self.controls
                 .iter()
-                .filter(|c| c.visible && (c.actionable || c.secure) && c.rect.contains(p)),
+                .filter(|c| c.visible && c.rect.contains(p) && (c.actionable || c.protected())),
         )?
-        .filter(|c| c.candidate())
         .ok_or(MISSING)
+    }
+
+    fn at(&self, p: DesktopPx) -> Result<&Control, &'static str> {
+        let control = self.covering(p)?;
+        control.candidate().then_some(control).ok_or(MISSING)
     }
     pub fn hit(&self, p: DesktopPx) -> Result<&Control, &'static str> {
         self.identified()?;
@@ -112,11 +184,29 @@ impl Snapshot {
     }
     /// Reject even a one-pixel overlap with another target or a protected field.
     pub fn drag_target(&self, start: DesktopPx, end: DesktopPx) -> Result<&Control, &'static str> {
+        self.drag_between(start, end, None)
+    }
+
+    /// Only independently resolved labels can authorize leaving the source.
+    pub(super) fn drag_between(
+        &self,
+        start: DesktopPx,
+        end: DesktopPx,
+        labels: Option<(&str, &str)>,
+    ) -> Result<&Control, &'static str> {
         let target = self.hit(start)?;
+        let drop = self.hit(end)?;
+        if let Some((source, destination)) = labels {
+            if target != self.named(source)? || drop != self.named(destination)? || target == drop {
+                return Err("Drag endpoints must match two distinct, unobstructed controls.");
+            }
+        } else if drop != target {
+            return Err("Cross-control drags require named endpoints.");
+        }
         let width = start.x.abs_diff(end.x);
         let height = start.y.abs_diff(end.y);
-        if !(4..=2048).contains(&width.max(height)) || self.hit(end)? != target {
-            return Err("Drag must stay inside one control and span 4–2048 pixels.");
+        if !(4..=2048).contains(&width.max(height)) {
+            return Err("Drag must span 4–2048 pixels.");
         }
         let bounds = Rect {
             x: start.x.min(end.x),
@@ -126,9 +216,10 @@ impl Snapshot {
         };
         if self.controls.iter().any(|c| {
             c.id != target.id
+                && c.id != drop.id
                 && c.visible
-                && (c.actionable || c.secure)
                 && c.rect.clip(bounds).is_some()
+                && (c.actionable || c.protected())
         }) {
             return Err("Drag crosses another control.");
         }
@@ -140,21 +231,47 @@ impl Snapshot {
     pub fn require_absent(&self, text: &str) -> Result<(), &'static str> {
         self.identified()?;
         let name = query(text)?;
-        if self.controls.iter().any(|c| normalized(&c.name) == name) {
+        if self.controls.iter().any(|c| c.matches_label(&name)) {
             return Err("The expected control is already present.");
         }
         Ok(())
     }
     pub fn named(&self, text: &str) -> Result<&Control, &'static str> {
+        self.lookup(text)?.ok_or(MISSING)
+    }
+
+    /// Inspect a disabled control without making it an eligible input target.
+    pub(super) fn observe_enabled(&self, text: &str) -> Result<&Control, &'static str> {
         self.identified()?;
         let name = query(text)?;
-        unique(
+        let control = unique(
             self.controls
                 .iter()
-                .filter(|c| c.candidate() && normalized(&c.name) == name),
+                .filter(|c| c.visible && c.matches_label(&name)),
         )?
-        .filter(|c| self.at_center(c))
-        .ok_or(MISSING)
+        .ok_or(MISSING)?;
+        let center = control.rect.center().ok_or(MISSING)?;
+        if !control.observable() || self.covering(center)? != control {
+            return Err(MISSING);
+        }
+        Ok(control)
+    }
+    /// Only an absent label is safe to retry. Do not wait out ambiguity or
+    /// silently select a different control when the original is unsafe.
+    pub(super) fn lookup(&self, text: &str) -> Result<Option<&Control>, &'static str> {
+        self.identified()?;
+        let name = query(text)?;
+        let found = unique(
+            self.controls
+                .iter()
+                .filter(|c| c.visible && c.matches_label(&name)),
+        )?;
+        if let Some(c) = found
+            && (!c.candidate() || !self.at_center(c))
+        {
+            return Err(MISSING);
+        }
+        Ok(found)
     }
     /// Re-resolve against a fresh observation after review. The caller checks frame age
     /// and content in addition to the semantic identity checked here.
@@ -178,16 +295,25 @@ impl Snapshot {
     }
     /// Marks may identify static text. Ambiguous accessibility data is never silently
     /// replaced by OCR, and an OCR mark is returned only as a rectangle.
-    pub fn point(&self, text: &str, ocr: &[OcrLabel]) -> Result<Rect, &'static str> {
+    pub(super) fn local_mark(&self, text: &str) -> Result<Option<Rect>, &'static str> {
         self.validate()?;
         let name = query(text)?;
-        if let Some(c) = unique(
+        if sensitive(&name) {
+            return Err("Cannot mark a secure field.");
+        }
+        let control = unique(
             self.controls
                 .iter()
-                .filter(|c| c.visible && !c.secure && normalized(&c.name) == name),
-        )? {
-            return self.markable(c.rect);
+                .filter(|c| c.visible && c.matches_label(&name)),
+        )?;
+        control.map(|c| self.markable(c.rect)).transpose()
+    }
+
+    pub fn point(&self, text: &str, ocr: &[OcrLabel]) -> Result<Rect, &'static str> {
+        if let Some(rect) = self.local_mark(text)? {
+            return Ok(rect);
         }
+        let name = query(text)?;
         let (w, h) = self.frame.image_size();
         if !ocr.is_empty()
             && (u64::from(w) * u64::from(h) > 4_000_000
@@ -205,7 +331,7 @@ impl Snapshot {
         if self
             .controls
             .iter()
-            .any(|c| c.visible && c.secure && c.rect.clip(rect).is_some())
+            .any(|c| c.visible && c.rect.clip(rect).is_some() && c.protected())
         {
             return Err("Cannot mark a secure field.");
         }
@@ -213,35 +339,92 @@ impl Snapshot {
     }
 }
 
+// Match OpenSky's spacing, reserving a 30-pixel square for our two-digit
+// markers. Only the fallback at the control's corner may cover a label.
+fn badge_slot(snapshot: &Snapshot, control: Rect, used: &[Rect]) -> Option<Rect> {
+    let bounds = snapshot.frame.crop;
+    if bounds.width < 32 || bounds.height < 32 {
+        return None;
+    }
+    let left = i64::from(control.x);
+    let top = i64::from(control.y);
+    let x = left + i64::from(control.width.div_ceil(2));
+    let y = top + i64::from(control.height.div_ceil(2));
+    let xs = i64::from(bounds.x) + 16..=bounds.right() - 16;
+    let ys = i64::from(bounds.y) + 16..=bounds.bottom() - 16;
+    let slot = |(x, y): (i64, i64)| {
+        if !xs.contains(&x) || !ys.contains(&y) {
+            return None;
+        }
+        let rect = Rect {
+            x: (x - 15) as i32,
+            y: (y - 15) as i32,
+            width: 30,
+            height: 30,
+        };
+        used.iter()
+            .all(|r| r.x.abs_diff(rect.x) >= 33 || r.y.abs_diff(rect.y) >= 32)
+            .then_some(rect)
+    };
+    [
+        (left - 19, y),
+        (control.right() + 19, y),
+        (x, control.bottom() + 17),
+        (x, top - 17),
+    ]
+    .into_iter()
+    .filter_map(slot)
+    .find(|badge| {
+        !snapshot
+            .controls
+            .iter()
+            .any(|c| c.visible && c.rect.clip(*badge).is_some())
+    })
+    .or_else(|| {
+        slot((
+            left.clamp(*xs.start(), *xs.end()),
+            top.clamp(*ys.start(), *ys.end()),
+        ))
+    })
+}
+
 /// One-based, single-use choices. Drop the map on Stop or an unrelated request.
 pub struct Numbers {
     original: Option<Snapshot>,
     created_ms: u64,
     entries: Vec<Control>,
+    badges: Vec<Rect>,
 }
 impl Numbers {
     pub fn new(snapshot: &Snapshot, now_ms: u64) -> Self {
         let mut entries = Vec::new();
+        let mut badges = Vec::new();
         if snapshot.identified().is_ok() && snapshot.frame.fresh(now_ms, NUMBER_LIFETIME_MS) {
             let mut candidates: Vec<_> =
                 snapshot.controls.iter().filter(|c| c.candidate()).collect();
             candidates.sort_unstable_by_key(|c| (c.rect.y, c.rect.x, c.id));
-            entries.extend(
-                candidates
-                    .into_iter()
-                    .filter(|c| snapshot.at_center(c))
-                    .take(48)
-                    .cloned(),
-            );
+            for c in candidates.into_iter().filter(|c| snapshot.at_center(c)) {
+                if let Some(slot) = badge_slot(snapshot, c.rect, &badges) {
+                    entries.push(c.clone());
+                    badges.push(slot);
+                    if entries.len() == NUMBER_LIMIT {
+                        break;
+                    }
+                }
+            }
         }
         Self {
             original: (!entries.is_empty()).then(|| snapshot.clone()),
             created_ms: now_ms,
             entries,
+            badges,
         }
     }
     pub fn entries(&self) -> &[Control] {
         &self.entries
+    }
+    pub(super) fn badges(&self) -> &[Rect] {
+        &self.badges
     }
     /// Even a rejected choice invalidates this map. A successful choice still needs review.
     pub fn take(
@@ -251,6 +434,7 @@ impl Numbers {
         now_ms: u64,
     ) -> Result<Control, &'static str> {
         let entries = std::mem::take(&mut self.entries);
+        self.badges.clear();
         let original = self.original.take().ok_or("Unknown target number.")?;
         if !matches!(
             now_ms.checked_sub(self.created_ms),
@@ -277,6 +461,81 @@ impl Numbers {
 mod tests {
     use super::super::frame::{DisplayEpoch, DisplayId, FrameId};
     use super::*;
+    #[test]
+    fn only_a_missing_label_is_retryable() {
+        let mut s = snapshot();
+        assert_eq!(s.lookup("Continue"), Ok(None));
+        s.controls[0].name = "Continue".into();
+        assert_eq!(s.lookup("continue").unwrap().unwrap().id, 7);
+        s.controls[0].enabled = false;
+        assert!(s.lookup("continue").is_err());
+        let mut other = s.controls[0].clone();
+        other.enabled = true;
+        other.id = 2;
+        other.rect.x += 200;
+        s.controls.push(other);
+        assert_eq!(s.lookup("Continue"), Err(AMBIGUOUS));
+        assert_eq!(s.local_mark("Continue"), Err(AMBIGUOUS));
+        s.window = 0;
+        assert!(s.lookup("Missing").is_err());
+    }
+
+    #[test]
+    fn role_suffixes_require_a_button_and_never_break_ties() {
+        let mut s = snapshot();
+        for (role, name, request) in [
+            ("push button", "Next", "Next button"),
+            ("button", "继续", "继续按钮"),
+            ("AXButton", "繼續", "繼續按鈕"),
+        ] {
+            s.controls[0].role = role.into();
+            s.controls[0].name = name.into();
+            assert_eq!(s.named(request).map(|c| c.id), Ok(7), "{request}");
+            assert_eq!(s.local_mark(request), Ok(Some(s.controls[0].rect)));
+            assert!(s.require_absent(request).is_err());
+            s.controls[0].role = "entry".into();
+            assert_eq!(s.local_mark(request), Ok(None));
+            assert_eq!(s.lookup(request), Ok(None));
+        }
+        let mut literal = s.controls[0].clone();
+        literal.name = "繼續按鈕".into();
+        literal.id = 2;
+        literal.rect.x += 200;
+        s.controls[0].role = "button".into();
+        s.controls.push(literal);
+        assert_eq!(s.lookup("繼續按鈕"), Err(AMBIGUOUS));
+    }
+
+    #[test]
+    fn sensitive_unflagged_controls_are_not_choices_or_ocr_targets() {
+        let mut s = snapshot();
+        let rect = s.controls[0].rect;
+        let ocr = [OcrLabel {
+            rect,
+            text: "Continue".into(),
+        }];
+        for label in [
+            "Verification   Code",
+            "PIN",
+            "Your OTP",
+            "交易密码",
+            "驗證碼",
+            "信用卡",
+        ] {
+            s.controls[0].name = label.into();
+            assert!(s.named(label).is_err());
+            assert!(s.local_mark(label).is_err());
+            assert!(s.point("Continue", &ocr).is_err());
+            assert!(Numbers::new(&s, 10).entries().is_empty());
+        }
+        assert!(!sensitive("Spinning Hotpot"));
+        s.controls[0].name = "Other".into();
+        assert_eq!(s.local_mark("Continue"), Ok(None));
+        assert_eq!(s.point("Continue", &ocr), Ok(rect));
+        assert!(s.named("Continue").is_err());
+        assert!(s.point("OTP", &ocr).is_err());
+    }
+
     #[test]
     fn an_ambiguous_or_disabled_control_is_not_absent() {
         let mut s = snapshot();
@@ -421,17 +680,88 @@ mod tests {
         }
     }
     #[test]
+    fn badges_stay_beside_labels_without_changing_the_click_target() {
+        let mut s = snapshot();
+        let control = &mut s.controls[0];
+        control.rect = Rect {
+            x: 100,
+            y: 50,
+            width: 60,
+            height: 30,
+        };
+        let mut numbers = Numbers::new(&s, 10);
+        let slot = numbers.badges()[0];
+        assert_eq!(slot.center(), Some(DesktopPx { x: 81, y: 65 }));
+        assert!(slot.clip(s.controls[0].rect).is_none());
+        s.frame.id = FrameId(2);
+        s.frame.captured_ms = 11;
+        let picked = numbers.take(1, &s, 11).unwrap();
+        assert_eq!(picked.rect.center(), Some(DesktopPx { x: 130, y: 65 }));
+        assert!(numbers.badges().is_empty());
+    }
+
+    #[test]
+    fn badges_do_not_cover_neighboring_labels_when_there_is_space() {
+        let mut s = snapshot();
+        let c = &mut s.controls[0];
+        c.rect = Rect {
+            x: 60,
+            y: 115,
+            width: 30,
+            height: 20,
+        };
+        let mut neighbor = c.clone();
+        neighbor.id += 1;
+        neighbor.rect.x = 100;
+        s.controls.push(neighbor);
+        let numbers = Numbers::new(&s, 10);
+        assert_eq!(numbers.badges().len(), 2);
+        assert_eq!(
+            numbers.badges()[1].center(),
+            Some(DesktopPx { x: 149, y: 125 })
+        );
+        for badge in numbers.badges() {
+            assert!(s.controls.iter().all(|c| badge.clip(c.rect).is_none()));
+        }
+    }
+
+    #[test]
+    fn crowded_displays_never_offer_invisible_choices() {
+        let mut s = snapshot();
+        s.frame.bounds.width = 40;
+        s.frame.bounds.height = 40;
+        s.frame.crop = s.frame.bounds;
+        s.controls[0].rect.y = 20;
+        let mut second = s.controls[0].clone();
+        second.id += 1;
+        second.rect.y = 0;
+        s.controls.push(second);
+        let mut numbers = Numbers::new(&s, 10);
+        assert_eq!(numbers.entries().len(), 1);
+        assert_eq!(numbers.entries()[0].id, 8);
+        assert_eq!(numbers.badges().len(), 1);
+        assert!(numbers.take(2, &s, 11).is_err());
+    }
+
+    #[test]
     fn stable_numbering_expiry_and_consumption() {
         let mut s = snapshot();
         let c = s.controls.pop().unwrap();
         for i in (1..=50).rev() {
             let mut item = c.clone();
             item.id = i;
-            item.rect.y = (i as i32) * 10;
+            item.rect.y = 40 + (i as i32 / 10) * 70;
+            item.rect.x = (i as i32 % 10) * 72;
             s.controls.push(item);
         }
         let mut numbers = Numbers::new(&s, 10);
         assert_eq!(numbers.entries().len(), 48);
+        for (i, badge) in numbers.badges().iter().enumerate() {
+            assert_eq!(s.frame.crop.clip(*badge), Some(*badge));
+            for other in &numbers.badges()[..i] {
+                assert!(badge.clip(*other).is_none());
+            }
+        }
         let mut fresh = s.clone();
         fresh.frame.id = FrameId(2);
         fresh.frame.captured_ms = 20009;

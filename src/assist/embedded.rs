@@ -1,13 +1,11 @@
 //! In-process English dictation with a user-supplied Wav2Vec2 CTC graph.
 //! No recording, model or transcript goes to a service.
 
-use std::fs::File;
-use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use rten::{Model, Value};
-use sha2::{Digest, Sha256};
 
+use super::models::{Bundle, Graph};
 use super::speech;
 
 const MAX_BYTES: u64 = 512 * 1024 * 1024;
@@ -19,10 +17,6 @@ const FORMAT: &str =
 
 /// Run on a blocking worker. Verify the graph before opening the microphone.
 pub fn local(seconds: u8, restart: speech::Restart<'_>) -> Result<String, String> {
-    let _session = speech::SESSION
-        .try_lock()
-        .map_err(|_| "Voice capture is busy.")?;
-    speech::check_idle()?;
     let model = load()?;
     speech::check_idle()?;
     let samples = speech::local_clip(seconds, Some(restart))?;
@@ -32,7 +26,7 @@ pub fn local(seconds: u8, restart: speech::Restart<'_>) -> Result<String, String
     speech::draft(&text)
 }
 
-fn load() -> Result<Model, String> {
+pub(super) fn bundle() -> Result<Bundle<1>, String> {
     let path = std::env::var_os("MAGE_ASSIST_WAV2VEC_MODEL")
         .map(PathBuf::from)
         .ok_or("Set MAGE_ASSIST_WAV2VEC_MODEL to a local Wav2Vec2 .rten file.")?;
@@ -42,34 +36,20 @@ fn load() -> Result<Model, String> {
         .ok_or("Set MAGE_ASSIST_WAV2VEC_BYTES to the exact model size.")?;
     let pin = std::env::var("MAGE_ASSIST_WAV2VEC_SHA256")
         .map_err(|_| "Set MAGE_ASSIST_WAV2VEC_SHA256 to the trusted model digest.")?;
-    let bytes = verified(&path, size, &pin)?;
-    speech::check_idle()?;
+    Ok(Bundle {
+        name: "wav2vec",
+        license: std::env::var("MAGE_ASSIST_WAV2VEC_LICENSE").ok(),
+        graphs: [Graph::new(&path, Some(size), MAX_BYTES, &pin)?],
+    })
+}
+
+fn load() -> Result<Model, String> {
+    let [bytes] = bundle()?.load(speech::check_idle)?;
     let model = Model::load(bytes).map_err(|e| format!("Cannot load Wav2Vec2 model: {e}"))?;
     if model.input_ids().len() != 1 || model.output_ids().len() != 1 {
         return Err(FORMAT.into());
     }
     Ok(model)
-}
-
-fn verified(path: &Path, size: u64, pin: &str) -> Result<Vec<u8>, String> {
-    if !path.is_absolute() || !(1..=MAX_BYTES).contains(&size) {
-        return Err("Use an absolute Wav2Vec2 model path and a size of 1 byte to 512 MiB.".into());
-    }
-    let mut digest = [0u8; 32];
-    hex::decode_to_slice(pin, &mut digest).map_err(|_| "Invalid Wav2Vec2 SHA-256.")?;
-    let meta = path.metadata().map_err(|e| e.to_string())?;
-    if !meta.is_file() || meta.len() != size {
-        return Err("Wav2Vec2 model file is missing or has the wrong size.".into());
-    }
-    // Pass the verified buffer directly to RTen rather than reopening the path.
-    let mut bytes = Vec::with_capacity(size as usize);
-    File::open(path)
-        .and_then(|file| file.take(size + 1).read_to_end(&mut bytes))
-        .map_err(|e| e.to_string())?;
-    if bytes.len() as u64 != size || Sha256::digest(&bytes)[..] != digest {
-        return Err("Wav2Vec2 model integrity check failed.".into());
-    }
-    Ok(bytes)
 }
 
 fn transcribe(model: &Model, samples: &[f32]) -> Result<String, String> {
@@ -124,9 +104,14 @@ fn decode(logits: Value) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sha2::{Digest, Sha256};
+    use std::path::Path;
 
     #[test]
     fn pins_exact_bytes_before_loading() {
+        let verified = |path: &Path, size, pin: &str| {
+            Graph::new(path, Some(size), MAX_BYTES, pin)?.source_bytes()
+        };
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
         let bytes = std::fs::read(&path).unwrap();
         let size = bytes.len() as u64;

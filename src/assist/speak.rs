@@ -1,7 +1,7 @@
 //! The caller must review the exact text, destination and audible playback first.
 
 use super::speech::{Active, DeviceHealth};
-use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use cpal::traits::{DeviceTrait, StreamTrait};
 use std::sync::Arc;
 use std::sync::{Mutex, mpsc};
 use std::time::{Duration, Instant};
@@ -12,6 +12,8 @@ const POLL: Duration = Duration::from_millis(20);
 static SESSION: Mutex<()> = Mutex::new(());
 mod playback;
 pub(super) use playback::Playback;
+pub(super) mod settings;
+pub(super) use settings::{Output, output};
 
 pub fn destination() -> Result<String, String> {
     endpoint(&std::env::var("MAGE_ASSIST_TTS_PORT").unwrap_or_default())
@@ -47,11 +49,14 @@ pub(super) fn check_idle() -> Result<(), String> {
     Ok(())
 }
 
-pub fn speak(text: &str) -> Result<(), String> {
+pub(super) fn speak(text: &str, expected: &Output) -> Result<(), String> {
     let _session = SESSION.try_lock().map_err(|_| "Speech is busy.")?;
     validate(text)?;
     let url = destination()?;
     check_idle()?;
+    if output()? != *expected {
+        return Err("Speech settings changed. Review them again.".into());
+    }
     let samples = crate::runtime::block_on(async {
         tokio::select! {
             result = request(&url, text) => result,
@@ -62,40 +67,43 @@ pub fn speak(text: &str) -> Result<(), String> {
             } => Err("Speech cancelled.".into()),
         }
     })?;
-    play_locked(samples, None)
+    play_locked(samples, expected, false)
 }
 
-pub(super) fn play_pcm(samples: Vec<i16>) -> Result<(), String> {
+pub(super) fn play_pcm(samples: Vec<i16>, expected: &Output) -> Result<(), String> {
     let _session = SESSION.try_lock().map_err(|_| "Speech is busy.")?;
-    play_locked(samples, None)
+    play_locked(samples, expected, false)
 }
 
-pub(super) fn play_reviewed(samples: Vec<i16>, output: &cpal::DeviceId) -> Result<(), String> {
+pub(super) fn play_reviewed(samples: Vec<i16>, output: &Output) -> Result<(), String> {
     let _session = SESSION.try_lock().map_err(|_| "Speech is busy.")?;
-    play_locked(samples, Some(output))
+    play_locked(samples, output, true)
 }
 
-fn play_locked(samples: Vec<i16>, expected: Option<&cpal::DeviceId>) -> Result<(), String> {
+fn play_locked(samples: Vec<i16>, expected: &Output, live: bool) -> Result<(), String> {
     if samples.is_empty() || samples.len() > MAX_BYTES / 2 {
         return Err("Invalid speech duration.".into());
     }
     check_idle()?;
-    let device = cpal::default_host()
-        .default_output_device()
-        .ok_or("No default audio output.")?;
-    if expected.is_some_and(|id| device.id().ok().as_ref() != Some(id)) {
-        return Err("Audio device changed. Review it again.".into());
+    let current = if live {
+        settings::live_output()?
+    } else {
+        output()?
+    };
+    if current != *expected {
+        return Err("Speech settings changed. Review them again.".into());
     }
+    let device = expected.route.device(&cpal::default_host())?;
     let supported = device.default_output_config().map_err(|e| e.to_string())?;
-    let config = super::speech::stream_config(&supported);
+    let config = super::speech::output_config(&supported);
     if !(8_000..=192_000).contains(&config.sample_rate) || !(1..=8).contains(&config.channels) {
         return Err("Unsupported audio output configuration.".into());
     }
     match supported.sample_format() {
-        cpal::SampleFormat::F32 => play::<f32>(device, config, samples),
-        cpal::SampleFormat::I16 => play::<i16>(device, config, samples),
-        cpal::SampleFormat::U16 => play::<u16>(device, config, samples),
-        cpal::SampleFormat::I32 => play::<i32>(device, config, samples),
+        cpal::SampleFormat::F32 => play::<f32>(device, config, samples, expected),
+        cpal::SampleFormat::I16 => play::<i16>(device, config, samples, expected),
+        cpal::SampleFormat::U16 => play::<u16>(device, config, samples, expected),
+        cpal::SampleFormat::I32 => play::<i32>(device, config, samples, expected),
         _ => Err("Unsupported audio output format.".into()),
     }
 }
@@ -181,7 +189,7 @@ fn render<T: cpal::SizedSample + cpal::FromSample<f32>>(
         return false;
     }
     if !out.is_empty() {
-        health.progress();
+        health.output_progress();
     }
     let Ok(mut audio) = cursor.try_lock() else {
         return false;
@@ -202,21 +210,24 @@ fn play<T: cpal::SizedSample + cpal::FromSample<f32>>(
     device: cpal::Device,
     config: cpal::StreamConfig,
     samples: Vec<i16>,
+    expected: &Output,
 ) -> Result<(), String> {
     let host = cpal::default_host();
-    let id = device.id().map_err(|_| "Cannot identify audio output.")?;
     let channels = usize::from(config.channels);
-    let rate = config.sample_rate as usize;
+    let rate = config.sample_rate as usize * 100 / usize::from(expected.speed);
+    let gain = f32::from(expected.volume) / 100.0;
     let check_device = |health: &DeviceHealth| {
         check_idle()?;
-        let current = host.default_output_device().and_then(|d| d.id().ok());
-        health.check_default("Speech playback", &id, current)?;
+        let current = expected.route.current_id(&host, &device);
+        health.check_default("Speech playback", &expected.route.id, current)?;
         check_idle()
     };
     // Keep the cursor and drain silence across replacements. Frames handed
     // to the backend are never replayed, even if it lost them.
     let cursor = Arc::new(Mutex::new(
-        resample(samples, rate).chain(std::iter::repeat_n(0.0, rate / 5)),
+        resample(samples, rate)
+            .map(move |v| v * gain)
+            .chain(std::iter::repeat_n(0.0, config.sample_rate as usize / 5)),
     ));
     let (done, rx) = mpsc::sync_channel(1);
     let build = |health: Arc<DeviceHealth>| {
@@ -234,12 +245,12 @@ fn play<T: cpal::SizedSample + cpal::FromSample<f32>>(
                     let _ = done.try_send(());
                 }
             },
-            move |error| failed.output_error(error.kind(), &mut recovered),
+            move |error| failed.output_stream_error(error, &mut recovered),
             Some(Duration::from_secs(2)),
         )
     };
     let mut active = Active::start(check_device, build, StreamTrait::play)?;
-    let deadline = Instant::now() + Duration::from_secs(35);
+    let deadline = Instant::now() + Duration::from_secs(5 + 3000 / u64::from(expected.speed));
     let mut next_check = Instant::now();
     while Instant::now() < deadline {
         check_idle()?;

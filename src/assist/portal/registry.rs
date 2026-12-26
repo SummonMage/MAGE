@@ -17,6 +17,8 @@ use std::{
 };
 
 mod format;
+#[cfg(feature = "assist-webm")]
+pub(super) mod monitor;
 use super::pixels::CaptureFailure;
 
 fn video_serial(props: Option<&DictRef>) -> Result<u64> {

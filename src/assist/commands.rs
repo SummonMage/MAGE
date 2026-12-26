@@ -1,9 +1,13 @@
 //! Local recognition uses only the caller's snapshot. No execution or model fallback happens here.
 
 use super::action::{Action, FOLDERS, app_id};
-use std::time::Duration;
+use regex::Regex;
+use std::{borrow::Cow, sync::LazyLock, time::Duration};
 
+mod numbers;
 mod phrasebook;
+
+pub(super) use numbers::{NumberCommand, number_command};
 
 #[derive(Debug)]
 pub struct ScrollMemory {
@@ -85,7 +89,7 @@ pub fn complete(text: &str, locale: &str, context: &Context<'_>) -> bool {
     match parse_with_context(text, locale, context) {
         Ok(Some(Action::Scroll { .. } | Action::Open { .. } | Action::CopyRegion { .. })) => true,
         Ok(Some(Action::Press { text: key })) => {
-            !spoken(text).starts_with("press ")
+            !spoken(without_prefix(text)).starts_with("press ")
                 || matches!(
                     key.as_str(),
                     "pageup" | "pagedown" | "home" | "end" | "up" | "down" | "right" | "left"
@@ -95,32 +99,112 @@ pub fn complete(text: &str, locale: &str, context: &Context<'_>) -> bool {
     }
 }
 
+pub(super) fn without_prefix(input: &str) -> &str {
+    static PREFIX: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)^\s*(?:(?:hey,?\s+)?(?:mage|open\s*sky),?\s+)?(?:please,?\s+)?(?:(?:can|could)\s+you\s+)?(?:please,?\s+)?").unwrap()
+    });
+    &input[PREFIX.find(input).unwrap().end()..]
+}
+
 fn spoken(text: &str) -> String {
-    let normalized = text
-        .split_whitespace()
+    text.split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
-        .to_ascii_lowercase();
-    let mut command = normalized.as_str();
-    for prefixes in [
-        &["hey, mage, ", "hey mage, ", "hey mage ", "mage, ", "mage "][..],
-        &["please, ", "please "],
-        &["can you ", "could you "],
-        &["please, ", "please "],
-    ] {
-        if let Some(rest) = prefixes
-            .iter()
-            .find_map(|prefix| command.strip_prefix(prefix))
-        {
-            command = rest;
-        }
+        .to_ascii_lowercase()
+}
+
+fn trim_politeness(text: &str) -> &str {
+    let text = text.trim_end_matches(['.', '!', '?']).trim_end();
+    text.strip_suffix(", please")
+        .or_else(|| text.strip_suffix(" please"))
+        .unwrap_or(text)
+}
+
+fn supports_chinese(locale: &str) -> bool {
+    matches!(
+        locale,
+        "auto" | "zh" | "zh-Hans" | "zh-Hant" | "zh-CN" | "zh-TW"
+    )
+}
+
+fn point_target(input: &str, locale: &str) -> Option<String> {
+    static EN: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)^(?:point (?:to|at)|highlight) (?:the )?(.{1,160}?)\s*[.?]?$").unwrap()
+    });
+    static ZH: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^[请請]?指出(.{1,158})(按钮|按鈕)[。！？.!?]?$").unwrap());
+    static COMPOUND: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"按钮|按鈕|指出|然后|然後|[，。！？、；,.!?;\p{Cc}\p{Cf}]").unwrap()
+    });
+    if let Some(captures) = EN.captures(input) {
+        let label = &captures[1];
+        return (!label.trim().is_empty() && label.encode_utf16().count() <= 96)
+            .then(|| format!("point {label}"));
     }
-    command.into()
+    if !supports_chinese(locale) {
+        return None;
+    }
+    let captures = ZH.captures(input)?;
+    let button = captures[1].trim();
+    (!button.is_empty() && button.encode_utf16().count() <= 94 && !COMPOUND.is_match(&captures[1]))
+        .then(|| format!("point {button}{}", &captures[2]))
+}
+
+/// Route speech like typed requests without changing literal text or workflow values.
+pub(crate) fn dispatch_text(input: &str) -> Cow<'_, str> {
+    static KEYWORD: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"(?i)^(?:dry run|follow text|serve text|delete recording|",
+            r"portal (?:stream|record|bind|guard)|display|read|point|click|",
+            r"drag|caption|local (?:plan|auto)|ask|follow|auto|transcribe|narrate|duplex|live|say|listen) ",
+        ))
+        .unwrap()
+    });
+    let raw = without_prefix(input);
+    if let Some(point) = point_target(raw, &language()) {
+        return Cow::Owned(point);
+    }
+    let spoken = raw.trim_end().to_ascii_lowercase();
+    let command = trim_politeness(&spoken);
+    if matches!(
+        command,
+        "help"
+            | "setup"
+            | "stop"
+            | "pause"
+            | "resume"
+            | "displays"
+            | "classify"
+            | "caption"
+            | "apps"
+            | "audio-devices"
+            | "diagnostics"
+            | "retention"
+            | "provider models"
+            | "plan failures"
+            | "observe"
+            | "controls"
+            | "show numbers"
+            | "list recordings"
+            | "portal probe"
+            | "portal stream"
+            | "portal bind"
+            | "portal guard"
+            | "list workflows"
+    ) {
+        return Cow::Owned(command.to_owned());
+    }
+    if let Some(keyword) = KEYWORD.find(raw) {
+        let mut text = raw.to_owned();
+        text[..keyword.end()].make_ascii_lowercase();
+        return Cow::Owned(text);
+    }
+    Cow::Borrowed(input)
 }
 
 pub(super) fn request_text(input: &str) -> &str {
     let input = input.trim_start();
-    let command = input.strip_prefix("target ").unwrap_or(input).trim_start();
+    let command = without_prefix(input.strip_prefix("target ").unwrap_or(input));
     if ["type ", "paste ", "label "].iter().any(|prefix| {
         command
             .get(..prefix.len())
@@ -133,7 +217,7 @@ pub(super) fn request_text(input: &str) -> &str {
 }
 
 fn recognize(input: &str, locale: &str, context: &Context<'_>) -> Result<Option<Action>, String> {
-    let input = input.trim_start();
+    let input = without_prefix(input);
     for prefix in ["type ", "paste ", "label "] {
         if input
             .get(..prefix.len())
@@ -157,15 +241,8 @@ fn recognize(input: &str, locale: &str, context: &Context<'_>) -> Result<Option<
         return Ok(Some(action));
     }
     let raw = spoken(input);
-    let text = raw.trim_end_matches(['.', '!', '?']).trim_end();
-    let text = text
-        .strip_suffix(", please")
-        .or_else(|| text.strip_suffix(" please"))
-        .unwrap_or(text);
-    if matches!(
-        locale,
-        "auto" | "zh" | "zh-Hans" | "zh-Hant" | "zh-CN" | "zh-TW"
-    ) {
+    let text = trim_politeness(&raw);
+    if supports_chinese(locale) {
         let chinese = text.trim_end_matches(['。', '！']);
         // Whisper shares the two scripts. Only match whole phrasebook commands.
         match chinese {
@@ -209,7 +286,7 @@ fn recognize(input: &str, locale: &str, context: &Context<'_>) -> Result<Option<
             });
         }
     }
-    if let Some(key) = raw.strip_prefix("press ") {
+    if let Some(key) = without_prefix(&raw).strip_prefix("press ") {
         // Try a literal punctuation key before stripping sentence punctuation.
         let mut action = press(key);
         if action.validate().is_ok() {
@@ -301,7 +378,7 @@ fn recognize(input: &str, locale: &str, context: &Context<'_>) -> Result<Option<
                     .map_err(|_| "Expected whole milliseconds.")?,
             }
         }
-        "scroll" => {
+        "scroll" if !matches!(arg, "a little more" | "a bit more" | "a little bit more") => {
             let (direction, amount) = arg.split_once(' ').unwrap_or((arg, ""));
             let magnitude = match amount {
                 "" | "more" | "again" => 600,
@@ -318,7 +395,15 @@ fn recognize(input: &str, locale: &str, context: &Context<'_>) -> Result<Option<
                 _ => return Err("Invalid scroll direction.".into()),
             })
         }
-        _ if matches!(text, "a little more" | "a bit more" | "a little bit more") => {
+        _ if matches!(
+            text.strip_prefix("scroll ").unwrap_or(text),
+            "a little more" | "a bit more" | "a little bit more"
+        ) || (supports_chinese(locale)
+            && matches!(
+                text.trim_end_matches(['。', '！']),
+                "再滚动一点" | "再滾動一點" | "再捲動一點"
+            )) =>
+        {
             let memory = context
                 .scroll
                 .filter(|m| {
@@ -408,6 +493,91 @@ fn shortcut(text: &str, mac: bool) -> Option<Action> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pointing_stays_read_only_and_preserves_labels_and_literals() {
+        for (input, expected) in [
+            ("Point to the Save button.", "point Save button"),
+            ("point at Next?", "point Next"),
+            ("highlight CTRL+Z", "point CTRL+Z"),
+            ("请指出继续按钮。", "point 继续按钮"),
+            ("請指出儲存按鈕！", "point 儲存按鈕"),
+        ] {
+            assert_eq!(point_target(input, "auto").as_deref(), Some(expected));
+        }
+        assert_eq!(dispatch_text("please highlight Save"), "point Save");
+        assert_eq!(
+            dispatch_text("type point to the Save button."),
+            "type point to the Save button."
+        );
+        assert_eq!(point_target("指出继续按钮", "en"), None);
+        for invalid in [
+            "指出按钮",
+            "指出保存按钮然后指出退出按钮",
+            "指出保存\u{200d}按钮",
+            "highlight ",
+        ] {
+            assert_eq!(point_target(invalid, "auto"), None);
+        }
+        assert_eq!(
+            point_target(&format!("highlight {}", "😀".repeat(49)), "auto"),
+            None
+        );
+    }
+
+    #[test]
+    fn speech_routes_commands_without_rewriting_their_arguments() {
+        for input in [
+            "Help",
+            "HELP!",
+            "Hey, Mage could you help, please?",
+            "Open Sky, Help.",
+        ] {
+            assert_eq!(dispatch_text(input), "help", "{input}");
+        }
+        assert_eq!(dispatch_text("Show Numbers."), "show numbers");
+        assert_eq!(dispatch_text("Transcribe 3"), "transcribe 3");
+        assert_eq!(
+            dispatch_text("Please Ask Where Is Foo?"),
+            "ask Where Is Foo?"
+        );
+        assert_eq!(dispatch_text("Follow Text MiXeD!"), "follow text MiXeD!");
+        assert_eq!(dispatch_text("Helpful."), "Helpful.");
+        assert_eq!(dispatch_text("Type Stop!"), "Type Stop!");
+        assert_eq!(dispatch_text("Hey Mage, stop."), "stop");
+    }
+
+    #[test]
+    fn greeting_variants_keep_literals_and_match_complete_words() {
+        for prefix in [
+            "Hey, MAGE ",
+            "Hey, Open Sky, ",
+            "Opensky ",
+            "Hey  Mage,  please, could you ",
+        ] {
+            let input = format!("{prefix}Press Enter!");
+            assert_eq!(
+                parse(&input).unwrap(),
+                parse("press enter").unwrap(),
+                "{input}"
+            );
+            let input = format!("{prefix}Type MiXeD, please!  ");
+            assert_eq!(
+                parse(request_text(&input)).unwrap(),
+                Some(Action::Type {
+                    text: "MiXeD, please!  ".into(),
+                })
+            );
+        }
+        for text in [
+            "Magecraft press enter",
+            "Open skyline press enter",
+            "Hey, press enter",
+        ] {
+            assert_eq!(without_prefix(text), text);
+            assert!(!matches!(parse(text), Ok(Some(_))), "{text}");
+        }
+    }
 
     #[test]
     fn offline_opensky_literal_catalogue() {
@@ -610,8 +780,30 @@ mod tests {
         };
         let more = |ctx: &Context<'_>| parse_with_context("a little more.", "en", ctx);
         assert_eq!(more(&ctx), Ok(Some(scroll(-200))));
+        for (phrase, locale) in [
+            ("Please scroll a bit more!", "en"),
+            ("scroll a little more", "en"),
+            ("scroll a little bit more", "en"),
+            ("再滚动一点。", "zh-CN"),
+            ("再滾動一點", "zh-TW"),
+            ("再捲動一點！ ", "zh-Hant"),
+            ("再滚动一点", "auto"),
+        ] {
+            assert_eq!(parse_with_context(phrase, locale, &ctx), more(&ctx));
+        }
+        for (phrase, locale) in [
+            ("再滚动一点", "ja"),
+            ("再捲動一點", "yue"),
+            ("不要再滚动一点", "zh"),
+            ("再滚动一点然后点击", "zh-Hans"),
+            ("再一點", "zh-Hant"),
+        ] {
+            assert_eq!(parse_with_context(phrase, locale, &ctx), Ok(None));
+        }
         ctx.target = "other";
         assert!(more(&ctx).is_err());
+        assert!(parse_with_context("scroll a little more", "en", &ctx).is_err());
+        assert!(parse_with_context("再滚动一点", "zh-CN", &ctx).is_err());
         ctx.target = "window";
         ctx.now += Duration::from_millis(1);
         assert!(more(&ctx).is_err());

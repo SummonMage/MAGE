@@ -74,6 +74,10 @@ fn controls(s: &Snapshot) -> Result<targeting::Snapshot, String> {
     Ok(screen)
 }
 
+fn sensitive(map: &targeting::Snapshot) -> bool {
+    map.controls.iter().any(|c| c.visible && c.protected())
+}
+
 // A field straddling displays can expose private pixels even when it is not a safe target.
 #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
 fn review_controls(s: &Snapshot) -> Result<targeting::Snapshot, String> {
@@ -134,28 +138,12 @@ fn grid(s: &Snapshot, rect: Rect) -> Result<(f64, f64), String> {
     ))
 }
 
-fn require_user(name: &str) -> bool {
-    let label = name.to_lowercase();
-    [
-        "password",
-        "passcode",
-        "security code",
-        "credit card",
-        "card number",
-        "cvv",
-        "one-time code",
-        "authentication required",
-        "authorize payment",
-        "recovery phrase",
-        "private key",
-        "unlock keyring",
-        "administrator privileges",
-    ]
-    .iter()
-    .any(|s| label.contains(s))
-}
-
-fn check_input(a: &Action, map: &targeting::Snapshot, pointer: (i32, i32)) -> Result<u64, String> {
+fn checked_target(
+    a: &Action,
+    map: &targeting::Snapshot,
+    pointer: (i32, i32),
+    labels: Option<(&str, &str)>,
+) -> Result<u64, String> {
     let focused = map
         .controls
         .iter()
@@ -163,7 +151,7 @@ fn check_input(a: &Action, map: &targeting::Snapshot, pointer: (i32, i32)) -> Re
         .collect::<Vec<_>>();
     if focused
         .iter()
-        .any(|c| c.secure || !c.enabled || !c.visible || require_user(&c.name))
+        .any(|c| c.protected() || !c.enabled || !c.visible)
     {
         return Err("Unsafe focused control.".into());
     }
@@ -171,20 +159,25 @@ fn check_input(a: &Action, map: &targeting::Snapshot, pointer: (i32, i32)) -> Re
         Action::Drag { x, y, to_x, to_y } => {
             let start = map.frame.grid_xy(*x, *y).ok_or("Invalid drag start.")?;
             let end = map.frame.grid_xy(*to_x, *to_y).ok_or("Invalid drag end.")?;
-            let control = map.drag_target(start, end)?;
-            if require_user(&control.name) {
-                return Err("This control requires the user.".into());
-            }
+            let control = map.drag_between(start, end, labels)?;
             Ok(control.id)
         }
         Action::Press { .. } | Action::Type { .. } | Action::Paste { .. } => {
             if focused.len() != 1 || !focused[0].actionable {
                 return Err("Need a single focused input control.".into());
             }
-            if matches!(a, Action::Paste { .. })
-                && !matches!(focused[0].role.as_str(), "entry" | "text")
-            {
-                return Err("Paste requires a focused text entry.".into());
+            if matches!(a, Action::Paste { .. }) {
+                let role = focused[0].role.as_str();
+                let editable = if cfg!(windows) {
+                    role == "edit"
+                } else if cfg!(target_os = "macos") {
+                    matches!(role, "AXTextField" | "AXTextArea")
+                } else {
+                    matches!(role, "entry" | "text")
+                };
+                if !editable {
+                    return Err("Paste requires a focused text entry.".into());
+                }
             }
             Ok(focused[0].id)
         }
@@ -201,9 +194,6 @@ fn check_input(a: &Action, map: &targeting::Snapshot, pointer: (i32, i32)) -> Re
                 _ => return Err("Incomplete position.".into()),
             };
             let control = map.hit(point)?;
-            if require_user(&control.name) {
-                return Err("This control requires the user.".into());
-            }
             Ok(control.id)
         }
         _ => Err("Unsupported input.".into()),
@@ -213,13 +203,24 @@ fn check_input(a: &Action, map: &targeting::Snapshot, pointer: (i32, i32)) -> Re
 pub(super) fn describe(a: &Action) -> String {
     match a {
         Action::Type { text } => format!("Type {} characters (hidden)", text.chars().count()),
-        Action::Paste { text } => format!("Paste {} characters (hidden)", text.chars().count()),
+        Action::Paste { text } => {
+            let method = if cfg!(target_os = "linux") {
+                "Paste with an empty clipboard or type directly"
+            } else {
+                "Type directly without touching the clipboard"
+            };
+            format!("{method} ({} characters, hidden)", text.chars().count())
+        }
         Action::Label { .. } => "Draw a label".into(),
         #[cfg(target_os = "linux")]
         Action::Open { text } if action::FOLDERS.contains(&text.as_str()) => {
             format!("Show {text:?} via org.freedesktop.FileManager1")
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "macos", windows))]
+        Action::Open { text } if action::FOLDERS.contains(&text.as_str()) => {
+            format!("Show {text:?} in the system file manager")
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         Action::Open { text } => match launch::destination(text) {
             Some(name) => format!("Activate {text:?} via {name}"),
             None => format!("No local activation for {text:?}"),
@@ -260,6 +261,7 @@ struct AutoInputs(Vec<(Action, u64)>);
 enum Effect {
     New(String),
     Focus(targeting::Control),
+    Enabled(targeting::Control),
 }
 
 impl Effect {
@@ -267,6 +269,13 @@ impl Effect {
         let effect = match expected {
             planner::Expectation::New(name) => Self::New(name),
             planner::Expectation::Focus(name) => Self::Focus(map.named(&name)?.clone()),
+            planner::Expectation::Enabled(name, enabled) => {
+                let control = map.observe_enabled(&name)?;
+                if control.enabled == enabled {
+                    return Err("Expected enabled state already holds.".into());
+                }
+                Self::Enabled(control.clone())
+            }
         };
         effect.before(map)?;
         Ok(effect)
@@ -279,6 +288,8 @@ impl Effect {
                 Ok(())
             }
             Self::Focus(_) => Err("Expected focus target changed or already has focus."),
+            Self::Enabled(control) if map.observe_enabled(&control.name)? == control => Ok(()),
+            Self::Enabled(_) => Err("The expected control changed before input."),
         }
     }
 
@@ -287,6 +298,17 @@ impl Effect {
             Self::New(name) => map.named(name).map(|_| ()).map_err(
                 |_| "Input sent but the expected new control was not verified. Check manually.",
             ),
+            Self::Enabled(control) => {
+                let mut expected = control.clone();
+                expected.enabled = !expected.enabled;
+                if map.observe_enabled(&control.name) == Ok(&expected) {
+                    Ok(())
+                } else {
+                    Err(
+                        "Input sent but the expected enabled state was not verified. Check manually.",
+                    )
+                }
+            }
             Self::Focus(control) => {
                 let mut expected = control.clone();
                 expected.focused = true;
@@ -333,11 +355,6 @@ impl Run<'_> {
         origin: &str,
     ) -> Result<(Snapshot, Option<image::RgbaImage>), String> {
         let screen = review_controls(observed)?;
-        let sensitive = |map: &targeting::Snapshot| {
-            map.controls
-                .iter()
-                .any(|c| c.visible && (c.secure || require_user(&c.name)))
-        };
         if sensitive(&screen) {
             return Err("Cannot share a screen containing sensitive controls.".into());
         }
@@ -360,7 +377,95 @@ impl Run<'_> {
         Ok((fresh, masked))
     }
 
-    fn automatic(&self, mut observed: Snapshot, goal: &str) -> Result<String, String> {
+    #[cfg(feature = "assist-ocr")]
+    fn local_plan(
+        &mut self,
+        mut observed: Snapshot,
+        goal: &str,
+        automatic: bool,
+    ) -> Result<String, String> {
+        let mut history = AutoInputs::default();
+        let started = std::time::Instant::now();
+        let limit = if automatic {
+            super::cli::step_limit(4)
+        } else {
+            1
+        };
+        for turn in 1..=limit {
+            check()?;
+            if started.elapsed() >= Duration::from_secs(120) {
+                return Err("Local planning time limit reached. Check the desktop.".into());
+            }
+            let Some(next) =
+                self.local_turn(&observed, goal, &mut history, turn, limit, automatic)?
+            else {
+                return Ok(format!(
+                    "The local planner proposed stopping after {} verified inputs. Check the result.",
+                    history.0.len()
+                ));
+            };
+            observed = next;
+        }
+        if automatic {
+            Ok(format!(
+                "Local planning stopped at the limit of {limit} verified inputs. Check the result."
+            ))
+        } else {
+            Ok("One local input sent. Its expected control change was verified.".into())
+        }
+    }
+
+    #[cfg(feature = "assist-ocr")]
+    fn local_turn(
+        &mut self,
+        observed: &Snapshot,
+        goal: &str,
+        history: &mut AutoInputs,
+        turn: usize,
+        limit: usize,
+        automatic: bool,
+    ) -> Result<Option<Snapshot>, String> {
+        let screen = review_controls(observed)?;
+        if sensitive(&screen) {
+            return Err("Local planning is unavailable with sensitive controls.".into());
+        }
+        let masked = privacy::masked(observed, &screen.controls)?;
+        let image = masked.as_ref().unwrap_or(&observed.image);
+        let fresh = self.approve_preview(
+            observed,
+            format!("Local planning {turn}/{limit}: analyze this screen on this device? No upload. Input requires a separate review."),
+            image,
+        )?;
+        let current = review_controls(&fresh)?;
+        if current.controls != screen.controls || sensitive(&current) {
+            return Err("Controls changed during local model review.".into());
+        }
+        check()?;
+        let proposal = vision::propose(image, goal, automatic)
+            .inspect_err(|_| self.record_failure("local model response"))?;
+        check()?;
+        let Some(proposal) = proposal else {
+            return Ok(None);
+        };
+        let planner::Decision::Actions(batch, Some(expected)) = proposal else {
+            self.record_failure("missing local outcome");
+            return Err("The local model must propose one input and one observable effect.".into());
+        };
+        check()?;
+        self.verified_input(fresh, &batch, expected, None, history)
+            .map(Some)
+    }
+
+    // Keep fixed stages only. Never store goals, responses, labels, actions or error strings.
+    fn record_failure(&mut self, stage: &'static str) {
+        let failures = &mut self.session.plan_failures;
+        if failures.len() >= 8 {
+            failures.pop_front();
+        }
+        failures.push_back(stage);
+    }
+
+    fn automatic(&mut self, mut observed: Snapshot, goal: &str) -> Result<String, String> {
         let mut client = planner::Planner::from_env()?;
         client.start_loop();
         let mut prompt = goal.to_owned();
@@ -368,12 +473,19 @@ impl Run<'_> {
         loop {
             let inputs = history.0.len();
             check()?;
+            if inputs >= super::cli::step_limit(usize::MAX) {
+                return Ok(format!(
+                    "Automatic planning stopped at the limit of {inputs} verified inputs. Check the result."
+                ));
+            }
             if !client.active() {
                 return Err("Automatic planning budget exhausted.".into());
             }
             let (fresh, masked) = self.share(&observed, &client.origin())?;
             observed = fresh;
-            let decision = client.automatic(&prompt, masked.as_ref().unwrap_or(&observed.image))?;
+            let decision = client
+                .automatic(&prompt, masked.as_ref().unwrap_or(&observed.image))
+                .inspect_err(|_| self.record_failure("provider response"))?;
             check()?;
             let (batch, expected) = match decision {
                 planner::Decision::Answer(answer) => {
@@ -383,42 +495,64 @@ impl Run<'_> {
                 }
                 planner::Decision::Actions(batch, Some(name)) => (batch, name),
                 planner::Decision::Actions(_, None) => {
+                    self.record_failure("missing provider outcome");
                     return Err("Missing expected effect.".into());
                 }
             };
-            let action = next_input(&batch, client.active())?;
-            let expected = Effect::prepare(expected, &controls(&observed)?)?;
-            if !self.desktop.supports(&action) {
-                return Err("Unsupported automatic input.".into());
-            }
-            let identity = (observed.window, observed.pid, observed.display);
-            let previous = observed.image.clone();
-            self.step(
-                &mut observed,
-                &Step::Act(action),
-                &mut None,
-                (1, 1),
-                Some((&client, &mut history, &expected)),
-            )?;
-            pause(200)?;
-            let after = self.desktop.observe(Some(observed.display))?;
-            if identity != (after.window, after.pid, after.display)
-                || !observed.same_context(&after)
-            {
-                return Err("Target or activity changed after automatic input.".into());
-            }
-            if previous == after.image {
-                return Err(
-                    "Input sent but no visible change detected. Check the target manually.".into(),
-                );
-            }
-            expected.verify(&controls(&after)?)?;
-            observed = after;
+            observed =
+                self.verified_input(observed, &batch, expected, Some(&client), &mut history)?;
             prompt = format!(
                 "Input {} was sent. The expected control change was verified. Inspect this new observation before deciding whether the goal is met.",
                 history.0.len()
             );
         }
+    }
+
+    fn verified_input(
+        &mut self,
+        mut observed: Snapshot,
+        batch: &ValidatedBatch,
+        expected: planner::Expectation,
+        client: Option<&planner::Planner>,
+        history: &mut AutoInputs,
+    ) -> Result<Snapshot, String> {
+        let action = next_input(batch, client.is_none_or(planner::Planner::active))
+            .inspect_err(|_| self.record_failure("input eligibility"))?;
+        let expected = Effect::prepare(expected, &controls(&observed)?)
+            .inspect_err(|_| self.record_failure("outcome eligibility"))?;
+        if !self.desktop.supports(&action) {
+            self.record_failure("unsupported input");
+            return Err("Unsupported automatic input.".into());
+        }
+        let identity = (observed.window, observed.pid, observed.display);
+        let previous = observed.image.clone();
+        self.step(
+            &mut observed,
+            &Step::Act(action),
+            &mut None,
+            (1, 1),
+            Some((client, history, &expected)),
+        )
+        .inspect_err(|_| self.record_failure("input review or delivery"))?;
+        pause(200)?;
+        let after = self
+            .desktop
+            .observe(Some(observed.display))
+            .inspect_err(|_| self.record_failure("post-input observation"))?;
+        if identity != (after.window, after.pid, after.display) || !observed.same_context(&after) {
+            self.record_failure("post-input context");
+            return Err("Target or activity changed after automatic input.".into());
+        }
+        if previous == after.image {
+            self.record_failure("no visible change");
+            return Err(
+                "Input sent but no visible change detected. Check the target manually.".into(),
+            );
+        }
+        expected
+            .verify(&controls(&after)?)
+            .inspect_err(|_| self.record_failure("unverified outcome"))?;
+        Ok(after)
     }
 
     fn approve(&self, s: &Snapshot, message: String) -> Result<Snapshot, String> {
@@ -481,15 +615,16 @@ impl Run<'_> {
             ));
         }
         if matches!(text, "controls" | "show numbers") {
+            #[cfg(target_os = "linux")]
+            let captured = std::time::Instant::now();
             let map = controls(&observed)?;
             let numbers = targeting::Numbers::new(&map, now());
             let mut list = Vec::new();
-            for (i, c) in numbers.entries().iter().enumerate() {
-                let p = c.rect.center().ok_or("Empty control.")?;
+            for (i, (c, badge)) in numbers.entries().iter().zip(numbers.badges()).enumerate() {
                 marks::number(
                     &mut observed.image,
-                    p.x - observed.origin.0,
-                    p.y - observed.origin.1,
+                    badge.x - observed.origin.0 + if i < 9 { 6 } else { 0 },
+                    badge.y - observed.origin.1 + 4,
                     i + 1,
                 );
                 list.push(format!(
@@ -500,59 +635,43 @@ impl Run<'_> {
                 ));
             }
             publish(&observed.image)?;
+            #[cfg(target_os = "linux")]
+            if text == "show numbers" && !numbers.entries().is_empty() {
+                // If SHAPE is unavailable, the local preview remains usable.
+                self.session.number_overlay =
+                    platform::NumberOverlay::show(&observed, &numbers, captured).ok();
+            }
             self.session.numbers = Some(numbers);
             return Ok(list.join("\n"));
         }
-        #[cfg(feature = "assist-ocr")]
-        if let Some(name) = text.strip_prefix("read ") {
-            let labels = ocr::labels(&observed.image, observed.origin)?;
-            let mut matches = labels.iter().filter(|l| l.text.eq_ignore_ascii_case(name));
-            let label = matches.next().ok_or("No exact text match.")?;
-            if matches.next().is_some() {
-                return Err("Ambiguous text match.".into());
+        let point = text.strip_prefix("point ");
+        if let Some(name) = point.or_else(|| text.strip_prefix("read ")) {
+            let (x, y, source) = point_at(&observed, name, point.is_some())?;
+            self.session.metadata = Some(Metadata::Mark {
+                display: observed.display,
+                space: "display_1000",
+                x,
+                y,
+                source,
+            });
+            if source == "ocr" {
+                return Ok(format!("Mark: read-only OCR at {x:.1}, {y:.1}"));
             }
-            let (x, y) = grid(&observed, label.rect)?;
-            marks::draw(
-                &mut observed.image,
-                &Action::Label {
-                    text: name.into(),
-                    x,
-                    y,
-                },
-            )?;
-            publish(&observed.image)?;
-            self.session.metadata = Some(Metadata::Mark {
-                display: observed.display,
-                space: "display_1000",
-                x,
-                y,
-                source: "ocr",
-            });
-            return Ok(format!("Mark: read-only OCR at {x:.1}, {y:.1}"));
-        }
-        if let Some(name) = text.strip_prefix("point ") {
-            let rect = controls(&observed)?.point(name, &[])?;
-            let (x, y) = grid(&observed, rect)?;
-            marks::draw(
-                &mut observed.image,
-                &Action::Label {
-                    text: name.into(),
-                    x,
-                    y,
-                },
-            )?;
-            publish(&observed.image)?;
-            self.session.metadata = Some(Metadata::Mark {
-                display: observed.display,
-                space: "display_1000",
-                x,
-                y,
-                source: "accessibility",
-            });
             return Ok(format!("Mark: {x:.1}, {y:.1}"));
         }
         let steps = if let Some(steps) = steps {
             steps
+        } else if let Some(goal) = text
+            .strip_prefix("local plan ")
+            .or_else(|| text.strip_prefix("local auto "))
+        {
+            #[cfg(feature = "assist-ocr")]
+            return self.local_plan(observed, goal, text.starts_with("local auto "));
+            #[cfg(not(feature = "assist-ocr"))]
+            {
+                let _ = goal;
+                return Err("Local planning requires assist-ocr.".into());
+            }
         } else if let Some(goal) = text.strip_prefix("auto ") {
             return self.automatic(observed, goal);
         } else if let Some(prompt) = text
@@ -593,11 +712,21 @@ impl Run<'_> {
             .filter_map(|s| match s {
                 Step::Act(a) => Some(a.clone()),
                 Step::Click(_) => Some(Action::Click { x: None, y: None }),
+                // Both endpoints are resolved again at delivery, not stored as coordinates.
+                Step::Drag { .. } => Some(Action::Drag {
+                    x: 100.,
+                    y: 100.,
+                    to_x: 200.,
+                    to_y: 200.,
+                }),
                 _ => None,
             })
             .collect::<Vec<_>>();
         if !cfg!(target_os = "linux") && steps.iter().any(|s| matches!(s, Step::SwitchWindow(_))) {
             return Err("Window switching requires Linux X11.".into());
+        }
+        if steps.len() > super::cli::step_limit(steps.len()) {
+            return Err("The sequence exceeds --max-steps. No steps were sent.".into());
         }
         if !actions.is_empty() {
             ValidatedBatch::with_support(actions, |a| {
@@ -654,10 +783,40 @@ impl Run<'_> {
         step: &Step,
         numbers: &mut Option<targeting::Numbers>,
         position: (usize, usize),
-        automatic: Option<(&planner::Planner, &mut AutoInputs, &Effect)>,
+        automatic: Option<(Option<&planner::Planner>, &mut AutoInputs, &Effect)>,
     ) -> Result<String, String> {
         let mut named = None;
+        let mut drag = None;
+        if position.1 > 1 {
+            // A previous step may have started an asynchronous repaint. Retry absence
+            // only; duplicate, protected and obstructed targets are terminal errors.
+            let targets: &[&str] = match step {
+                Step::Click(label) if label.parse::<usize>().is_err() => &[label.as_str()],
+                Step::Drag {
+                    source,
+                    destination,
+                } => &[source.as_str(), destination.as_str()],
+                _ => &[],
+            };
+            if !targets.is_empty() {
+                self.await_targets(s, targets)?;
+            }
+        }
         let action = match step {
+            Step::Point(name) => {
+                let (x, y, source) = point_at(s, name, true)?;
+                return Ok(format!("Mark: read-only {source} at {x:.1}, {y:.1}"));
+            }
+            Step::Drag {
+                source,
+                destination,
+            } => {
+                let map = controls(s)?;
+                let (x, y) = grid(s, map.named(source)?.rect)?;
+                let (to_x, to_y) = grid(s, map.named(destination)?.rect)?;
+                drag = Some((source.as_str(), destination.as_str()));
+                Action::Drag { x, y, to_x, to_y }
+            }
             Step::SwitchWindow(title) => {
                 #[cfg(target_os = "linux")]
                 {
@@ -688,21 +847,14 @@ impl Run<'_> {
                 }
             }
             Step::Expect(name) | Step::WaitFor(name) => {
-                let start = Instant::now();
-                loop {
-                    if controls(s)?.named(name).is_ok() {
-                        return Ok("Expectation met.".into());
-                    }
-                    if matches!(step, Step::Expect(_)) || start.elapsed() > Duration::from_secs(5) {
+                if matches!(step, Step::Expect(_)) {
+                    if controls(s)?.lookup(name)?.is_none() {
                         return Err("Expected control not found.".into());
                     }
-                    pause(150)?;
-                    let current = self.desktop.observe(Some(s.display))?;
-                    if !s.same_context(&current) {
-                        return Err("Target changed.".into());
-                    }
-                    *s = current;
+                } else {
+                    self.await_targets(s, &[name])?;
                 }
+                return Ok("Expectation met.".into());
             }
             Step::Click(name) => {
                 let map = controls(s)?;
@@ -724,7 +876,7 @@ impl Run<'_> {
             Step::Act(a) => a.clone(),
         };
         match &action {
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             Action::Open { text } => {
                 if let Some(folder) = launch::folder(text) {
                     let folder = folder?;
@@ -756,6 +908,9 @@ impl Run<'_> {
             }
             Action::Record { seconds } | Action::RecordWebm { seconds } => {
                 *s = self.approve(s, describe(&action))?;
+                #[cfg(target_os = "linux")]
+                let mut indicator =
+                    record::Indicator::show(s.origin, s.image.dimensions(), *seconds)?;
                 let start = Instant::now();
                 let mut previous = None;
                 let capture = || {
@@ -769,6 +924,8 @@ impl Run<'_> {
                         }
                         previous = Some(remaining);
                     }
+                    #[cfg(target_os = "linux")]
+                    indicator.update()?;
                     let next = self.desktop.observe(Some(s.display))?;
                     if !s.same_context(&next) {
                         return Err("Recording target changed.".into());
@@ -784,39 +941,57 @@ impl Run<'_> {
                 let map = controls(s)?;
                 if s.pid == 0
                     || s.pid == std::process::id()
-                    || map.controls.iter().any(|c| c.focused && c.secure)
+                    || map.controls.iter().any(|c| c.focused && c.protected())
                 {
                     return Err("Unsafe or unknown input target.".into());
                 }
-                let target = check_input(&action, &map, s.pointer)?;
+                let target = checked_target(&action, &map, s.pointer, drag)?;
                 let expected = automatic.as_ref().map(|(_, _, effect)| *effect);
                 let budget = if let Some((client, history, effect)) = automatic {
                     effect.before(&map)?;
                     history.reserve(&action, target)?;
-                    Some(client)
+                    client
                 } else {
                     None
                 };
-                let description = match &action {
-                    Action::Type { text } | Action::Paste { text }
-                        if text.chars().count() > 160
-                            || text.chars().any(char::is_control)
-                            || require_user(text) =>
-                    {
-                        return Err("Enter sensitive, long or multiline text manually.".into());
+                let description = if let Some((from, to)) = drag {
+                    format!("Drag from {from:?} to {to:?}. {}", describe(&action))
+                } else {
+                    match &action {
+                        Action::Type { text } | Action::Paste { text }
+                            if text.chars().count() > 160
+                                || text.chars().any(char::is_control)
+                                || targeting::sensitive(text) =>
+                        {
+                            return Err("Enter sensitive, long or multiline text manually.".into());
+                        }
+                        Action::Type { text } => format!("Type “{}”", text.escape_debug()),
+                        #[cfg(any(windows, target_os = "macos"))]
+                        Action::Paste { text } => format!(
+                            "Type “{}” directly without reading or changing the clipboard.",
+                            text.escape_debug()
+                        ),
+                        #[cfg(not(any(windows, target_os = "macos")))]
+                        Action::Paste { text } => format!(
+                            "Paste “{}” via Ctrl+V using the empty X11 clipboard, or type directly if it is occupied and every character is mapped. Other X11 clients may read clipboard text. Never paste secrets.",
+                            text.escape_debug()
+                        ),
+                        _ => describe(&action),
                     }
-                    Action::Type { text } => format!("Type “{}”", text.escape_debug()),
-                    Action::Paste { text } => format!(
-                        "Paste “{}” via Ctrl+V using the empty X11 clipboard. Other X11 clients may read it. Never paste secrets.",
-                        text.escape_debug()
-                    ),
-                    _ => describe(&action),
                 };
                 let mut summary = format!("Step {}/{}: {description}", position.0, position.1);
                 if let Some(effect) = expected {
                     let (change, name) = match effect {
                         Effect::New(name) => ("new control", name),
                         Effect::Focus(control) => ("focus on", &control.name),
+                        Effect::Enabled(control) => (
+                            if control.enabled {
+                                "disabled control"
+                            } else {
+                                "enabled control"
+                            },
+                            &control.name,
+                        ),
                     };
                     summary.push_str(&format!(" Expect {change}: “{}”.", name.escape_debug()));
                 }
@@ -826,7 +1001,9 @@ impl Run<'_> {
                 if let Some(effect) = expected {
                     effect.before(&current)?;
                 }
-                check_input(&action, &current, fresh.pointer)?;
+                if checked_target(&action, &current, fresh.pointer, drag)? != target {
+                    return Err("The reviewed target changed.".into());
+                }
                 if let Some((original, control)) = named {
                     original.verify(&control, &current)?
                 }
@@ -848,20 +1025,40 @@ impl Run<'_> {
                     },
                     &CANCEL,
                 )?;
-                #[cfg(target_os = "linux")]
                 if super::cli::slow() {
                     pause(250)?;
                 }
                 let after = self.desktop.observe(Some(fresh.display))?;
-                if position.0 < position.1
-                    && (fresh.window != after.window || fresh.pid != after.pid)
-                {
+                if position.0 < position.1 && !fresh.same_input_target(&after) {
                     return Err("Target changed after input. Remaining steps cancelled.".into());
                 }
                 *s = after;
             }
         }
         Ok("Completed.".into())
+    }
+    fn await_targets(&self, s: &mut Snapshot, names: &[&str]) -> Result<(), String> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            check()?;
+            let map = controls(s)?;
+            let mut ready = true;
+            for name in names {
+                ready &= map.lookup(name)?.is_some();
+            }
+            if ready {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Err("Expected control not found.".into());
+            }
+            pause(150)?;
+            let current = self.desktop.observe(Some(s.display))?;
+            if !s.same_context(&current) {
+                return Err("Target changed.".into());
+            }
+            *s = current;
+        }
     }
 }
 
@@ -889,6 +1086,46 @@ fn replay(
     Ok(result)
 }
 
+fn point_at(s: &Snapshot, name: &str, semantic: bool) -> Result<(f64, f64, &'static str), String> {
+    if targeting::sensitive(name) {
+        return Err("Cannot mark a secure field.".into());
+    }
+    let map = semantic.then(|| controls(s)).transpose()?;
+    let local = map
+        .as_ref()
+        .map(|m| m.local_mark(name))
+        .transpose()?
+        .flatten();
+    let (rect, source) = if let Some(rect) = local {
+        (rect, "accessibility")
+    } else {
+        #[cfg(not(feature = "assist-ocr"))]
+        return Err("No matching visible target. OCR requires assist-ocr.".into());
+        #[cfg(feature = "assist-ocr")]
+        {
+            let labels = ocr::labels(&s.image, s.origin)?;
+            let rect = match map {
+                Some(map) => map.point(name, &labels)?,
+                None => ocr::exact(&labels, name)?,
+            };
+            (rect, "ocr")
+        }
+    };
+    let (x, y) = grid(s, rect)?;
+    // A read-only annotation must never become the pixels used to approve later input.
+    let mut image = s.image.clone();
+    marks::draw(
+        &mut image,
+        &Action::Label {
+            text: name.into(),
+            x,
+            y,
+        },
+    )?;
+    publish(&image)?;
+    Ok((x, y, source))
+}
+
 fn step_failure(steps: &[Step], index: usize, error: String) -> String {
     let prefix = workflow::redacted_summary(&format!("Completed steps: {index}"), &steps[..index]);
     format!(
@@ -899,7 +1136,7 @@ fn step_failure(steps: &[Step], index: usize, error: String) -> String {
 }
 
 fn available(action: &Action) -> bool {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     if let Action::Open { text } = action {
         return launch::available(text);
     }
@@ -1091,8 +1328,8 @@ mod tests {
             "Administrator privileges",
             "Password:",
         ] {
-            assert!(require_user(name));
+            assert!(targeting::sensitive(name));
         }
-        assert!(!require_user("Project title"));
+        assert!(!targeting::sensitive("Project title"));
     }
 }

@@ -1,8 +1,11 @@
 //! The GPUI process keeps the X11 selection alive after the Assist request returns.
 
+use super::lifecycle::Offer;
 use anyhow::{Result, ensure};
 use image::{ImageEncoder, RgbaImage, codecs::png::PngEncoder};
 use std::{
+    os::fd::AsRawFd,
+    sync::{Arc, Mutex, Weak},
     thread,
     time::{Duration, Instant},
 };
@@ -15,16 +18,35 @@ use x11rb::{
 
 const LIFETIME: Duration = Duration::from_secs(300);
 const MAX_RGBA: usize = 16 * 1024 * 1024;
-const MAX_PNG: usize = 8 * 1024 * 1024;
+const MAX_PNG: usize = 16 * 1024 * 1024;
+const MAX_CHUNK: usize = 128 * 1024;
+const MAX_TRANSFERS: usize = 8;
+const IDLE: Duration = Duration::from_secs(5);
+const TRANSFER_LIFETIME: Duration = Duration::from_secs(30);
+
+// The worker owns the connection. Stop must also interrupt a worker blocked in X11.
+static ACTIVE: Mutex<(u64, Weak<RustConnection>)> = Mutex::new((0, Weak::new()));
+
+pub(super) fn clear() {
+    let mut active = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
+    active.0 = active.0.wrapping_add(1);
+    if let Some(conn) = active.1.upgrade() {
+        // SAFETY: The strong reference keeps our private X11 socket open for this call.
+        unsafe { libc::shutdown(conn.stream().as_raw_fd(), libc::SHUT_RDWR) };
+    }
+    active.1 = Weak::new();
+}
 
 pub fn copy(image: RgbaImage) -> Result<(), String> {
+    let generation = ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).0;
     super::check()?;
+    let offer = Offer::new()?;
     let png = encode(image).map_err(|e| e.to_string())?;
-    let owner = Owner::open(png).map_err(|e| format!("X11 clipboard: {e}"))?;
+    let owner = Owner::open(png, generation, &offer).map_err(|e| format!("X11 clipboard: {e}"))?;
     super::check()?;
     thread::Builder::new()
         .name("assist-clipboard".into())
-        .spawn(move || owner.serve())
+        .spawn(move || owner.serve(offer))
         .map_err(|e| e.to_string())?;
     Ok(())
 }
@@ -43,30 +65,46 @@ fn encode(image: RgbaImage) -> Result<Vec<u8>> {
         height,
         image::ExtendedColorType::Rgba8,
     )?;
+    ensure!(
+        png.len() <= MAX_PNG,
+        "Select a smaller region for the clipboard."
+    );
     Ok(png)
 }
 
-fn fits(bytes: usize, request_limit: usize) -> bool {
-    // Allow for ChangeProperty, the BIG-REQUESTS length word and alignment padding.
-    bytes <= MAX_PNG && bytes + 32 <= request_limit
+fn chunk_limit(request_limit: usize) -> usize {
+    // Leave room for ChangeProperty, the BIG-REQUESTS length word and padding.
+    request_limit.saturating_sub(32).min(MAX_CHUNK)
 }
 
 struct Owner {
-    conn: RustConnection,
+    conn: Arc<RustConnection>,
     window: Window,
     clipboard: Atom,
     targets: Atom,
     mime: Atom,
+    timestamp: Atom,
+    acquired: Timestamp,
+    incr: Atom,
+    chunk: usize,
     png: Vec<u8>,
+    transfers: Vec<Transfer>,
+}
+
+struct Transfer {
+    window: Window,
+    property: Atom,
+    offset: usize,
+    started: Instant,
+    progress: Instant,
 }
 
 impl Owner {
-    fn open(png: Vec<u8>) -> Result<Self> {
+    fn open(png: Vec<u8>, generation: u64, offer: &Offer) -> Result<Self> {
         let (conn, screen) = x11rb::connect(None)?;
-        ensure!(
-            fits(png.len(), conn.maximum_request_bytes()),
-            "Select a smaller region for the clipboard."
-        );
+        let conn = Arc::new(conn);
+        let chunk = chunk_limit(conn.maximum_request_bytes());
+        ensure!(chunk >= 1024, "The X11 request limit is too small.");
         let window = conn.generate_id()?;
         conn.create_window(
             0,
@@ -79,14 +117,45 @@ impl Owner {
             0,
             WindowClass::INPUT_ONLY,
             0,
-            &CreateWindowAux::default(),
+            &CreateWindowAux::default().event_mask(EventMask::PROPERTY_CHANGE),
         )?
         .check()?;
         let clipboard = conn.intern_atom(false, b"CLIPBOARD")?.reply()?.atom;
         let targets = conn.intern_atom(false, b"TARGETS")?.reply()?.atom;
         let mime = conn.intern_atom(false, b"image/png")?.reply()?.atom;
-        ensure!(!super::cancelled(), "Stopped.");
-        conn.set_selection_owner(window, clipboard, x11rb::CURRENT_TIME)?
+        let timestamp = conn.intern_atom(false, b"TIMESTAMP")?.reply()?.atom;
+        let incr = conn.intern_atom(false, b"INCR")?.reply()?.atom;
+        // A checked property change queues a server timestamp before the round trip returns.
+        conn.change_property32(
+            PropMode::REPLACE,
+            window,
+            timestamp,
+            AtomEnum::INTEGER,
+            &[0],
+        )?
+        .check()?;
+        let acquired = match conn.poll_for_event()? {
+            Some(Event::PropertyNotify(e))
+                if e.window == window
+                    && e.atom == timestamp
+                    && e.response_type == PROPERTY_NOTIFY_EVENT =>
+            {
+                e.time
+            }
+            _ => anyhow::bail!("Could not timestamp the clipboard."),
+        };
+        ensure!(!super::cancelled() && !offer.revoked(), "Stopped.");
+        {
+            let mut active = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
+            ensure!(active.0 == generation, "Stopped.");
+            if let Some(previous) = active.1.upgrade() {
+                // SAFETY: This is another private connection held open by the strong reference.
+                unsafe { libc::shutdown(previous.stream().as_raw_fd(), libc::SHUT_RDWR) };
+            }
+            active.0 = active.0.wrapping_add(1);
+            active.1 = Arc::downgrade(&conn);
+        }
+        conn.set_selection_owner(window, clipboard, acquired)?
             .check()?;
         ensure!(
             conn.get_selection_owner(clipboard)?.reply()?.owner == window,
@@ -98,17 +167,59 @@ impl Owner {
             clipboard,
             targets,
             mime,
+            timestamp,
+            acquired,
+            incr,
+            chunk,
             png,
+            transfers: Vec::new(),
         })
     }
 
-    fn serve(self) {
+    fn serve(mut self, offer: Offer) {
         // Dropping this connection destroys only our window, never a later owner's selection.
         let start = Instant::now();
+        let mut next_check = start;
         while start.elapsed() < LIFETIME && !super::cancelled() {
+            let now = Instant::now();
+            if now >= next_check {
+                if offer.revoked() {
+                    break;
+                }
+                next_check = now + Duration::from_millis(100);
+            }
+            for i in (0..self.transfers.len()).rev() {
+                let transfer = &self.transfers[i];
+                if now.duration_since(transfer.progress) >= IDLE
+                    || now.duration_since(transfer.started) >= TRANSFER_LIFETIME
+                {
+                    self.finish(i);
+                }
+            }
             match self.conn.poll_for_event() {
-                Err(_) | Ok(Some(Event::SelectionClear(_))) => break,
-                Ok(None) => thread::sleep(Duration::from_millis(20)),
+                Err(_) => break,
+                Ok(Some(Event::SelectionClear(e)))
+                    if e.response_type == SELECTION_CLEAR_EVENT
+                        && e.owner == self.window
+                        && e.selection == self.clipboard =>
+                {
+                    break;
+                }
+                Ok(None) => thread::sleep(Duration::from_millis(if self.transfers.is_empty() {
+                    20
+                } else {
+                    2
+                })),
+                Ok(Some(Event::DestroyNotify(e))) if e.response_type == DESTROY_NOTIFY_EVENT => {
+                    self.transfers.retain(|t| t.window != e.window);
+                }
+                Ok(Some(Event::PropertyNotify(e)))
+                    if e.response_type == PROPERTY_NOTIFY_EVENT && e.state == Property::DELETE =>
+                {
+                    if let Some(i) = self.pending(e.window, e.atom) {
+                        self.advance(i);
+                    }
+                }
                 Ok(Some(Event::SelectionRequest(req)))
                     if req.owner == self.window
                         && req.selection == self.clipboard
@@ -122,23 +233,108 @@ impl Owner {
         }
     }
 
-    fn reply(&self, req: SelectionRequestEvent) -> Result<()> {
+    fn pending(&self, window: Window, property: Atom) -> Option<usize> {
+        self.transfers
+            .iter()
+            .position(|t| t.window == window && t.property == property)
+    }
+
+    fn watch(&self, window: Window, mask: EventMask) -> Result<()> {
+        self.conn
+            .change_window_attributes(window, &ChangeWindowAttributesAux::new().event_mask(mask))?
+            .check()?;
+        Ok(())
+    }
+
+    fn finish(&mut self, i: usize) {
+        let window = self.transfers.swap_remove(i).window;
+        if !self.transfers.iter().any(|t| t.window == window) {
+            let _ = self.watch(window, EventMask::NO_EVENT);
+        }
+    }
+
+    fn advance(&mut self, i: usize) {
+        // A delete acknowledges the previous value. The last acknowledgement gets
+        // a zero-length property of the real type, even for an exact chunk multiple.
+        let t = &mut self.transfers[i];
+        let end = (t.offset + self.chunk).min(self.png.len());
+        let bytes = &self.png[t.offset..end];
+        let sent = self
+            .conn
+            .change_property8(PropMode::REPLACE, t.window, t.property, self.mime, bytes)
+            .is_ok_and(|cookie| cookie.check().is_ok());
+        if sent && !bytes.is_empty() {
+            t.offset = end;
+            t.progress = Instant::now();
+        } else {
+            self.finish(i);
+        }
+    }
+
+    fn begin(&mut self, window: Window, property: Atom) -> Result<()> {
+        ensure!(self.transfers.len() < MAX_TRANSFERS, "Too many transfers.");
+        self.watch(
+            window,
+            EventMask::PROPERTY_CHANGE | EventMask::STRUCTURE_NOTIFY,
+        )?;
+        let now = Instant::now();
+        self.transfers.push(Transfer {
+            window,
+            property,
+            offset: 0,
+            started: now,
+            progress: now,
+        });
+        self.conn
+            .change_property32(
+                PropMode::REPLACE,
+                window,
+                property,
+                self.incr,
+                &[self.png.len() as u32],
+            )?
+            .check()?;
+        Ok(())
+    }
+
+    fn reply(&mut self, req: SelectionRequestEvent) -> Result<()> {
         let property = if req.property == x11rb::NONE {
             req.target
         } else {
             req.property
         };
-        let success = if req.target == self.targets {
+        let mut incremental = false;
+        let success = if req.requestor == self.window
+            || self.pending(req.requestor, property).is_some()
+            || (req.time != x11rb::CURRENT_TIME
+                && (req.time.wrapping_sub(self.acquired) as i32) < 0)
+        {
+            false
+        } else if req.target == self.targets {
             self.conn
                 .change_property32(
                     PropMode::REPLACE,
                     req.requestor,
                     property,
                     AtomEnum::ATOM,
-                    &[self.targets, self.mime],
+                    &[self.targets, self.timestamp, self.mime],
                 )?
                 .check()
                 .is_ok()
+        } else if req.target == self.timestamp {
+            self.conn
+                .change_property32(
+                    PropMode::REPLACE,
+                    req.requestor,
+                    property,
+                    AtomEnum::INTEGER,
+                    &[self.acquired],
+                )?
+                .check()
+                .is_ok()
+        } else if req.target == self.mime && self.png.len() > self.chunk {
+            incremental = true;
+            self.begin(req.requestor, property).is_ok()
         } else if req.target == self.mime {
             self.conn
                 .change_property8(
@@ -153,7 +349,8 @@ impl Owner {
         } else {
             false
         };
-        self.conn
+        let notified = self
+            .conn
             .send_event(
                 false,
                 req.requestor,
@@ -168,7 +365,14 @@ impl Owner {
                     property: if success { property } else { x11rb::NONE },
                 },
             )?
-            .check()?;
+            .check();
+        if incremental
+            && (!success || notified.is_err())
+            && let Some(i) = self.pending(req.requestor, property)
+        {
+            self.finish(i);
+        }
+        notified?;
         Ok(())
     }
 }
@@ -187,10 +391,8 @@ mod tests {
 
     #[test]
     fn direct_transfer_respects_both_limits() {
-        assert!(fits(992, 1024));
-        assert!(!fits(993, 1024));
-        assert!(!fits(1, 0));
-        assert!(fits(MAX_PNG, usize::MAX));
-        assert!(!fits(MAX_PNG + 1, usize::MAX));
+        assert_eq!(chunk_limit(1024), 992);
+        assert_eq!(chunk_limit(0), 0);
+        assert_eq!(chunk_limit(usize::MAX), MAX_CHUNK);
     }
 }

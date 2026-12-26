@@ -13,8 +13,14 @@ pub(super) fn input() -> Option<File> {
     file.is_terminal().then_some(file)
 }
 
-pub(super) fn approve(file: File, card: &str, challenge: &str) -> bool {
-    let Ok(mut out) = File::options().write(true).open("CONOUT$") else {
+pub(super) fn approve(
+    file: File,
+    card: &str,
+    challenge: &str,
+    guard: &super::super::RequestGuard,
+) -> bool {
+    // GetConsoleMode, used by is_terminal, needs read access to the screen buffer.
+    let Ok(mut out) = File::options().read(true).write(true).open("CONOUT$") else {
         return false;
     };
     if !out.is_terminal()
@@ -30,7 +36,7 @@ pub(super) fn approve(file: File, card: &str, challenge: &str) -> bool {
     let handle = HANDLE(file.as_raw_handle());
     let start = Instant::now();
     let mut answer = Vec::new();
-    while start.elapsed() < Duration::from_secs(30) && super::super::check().is_ok() {
+    while start.elapsed() < Duration::from_secs(30) && super::review_active(guard) {
         let mut count = 0;
         // SAFETY: The console file owns this handle throughout the read.
         if unsafe { GetNumberOfConsoleInputEvents(handle, &mut count) }.is_err() {

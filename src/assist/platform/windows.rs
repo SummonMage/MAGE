@@ -257,6 +257,10 @@ fn owner(hwnd: HWND) -> Result<(u32, u32)> {
 
 impl Guard {
     fn read(display: usize) -> Result<Self> {
+        Self::during_drag(display, None)
+    }
+
+    fn during_drag(display: usize, held: Option<HWND>) -> Result<Self> {
         let displays = monitors()?;
         let monitor = displays.get(display).context("Missing selected display.")?;
         unsafe {
@@ -269,7 +273,7 @@ impl Guard {
             GetGUIThreadInfo(tid, &mut gui)?;
             ensure!(
                 gui.hwndActive == window
-                    && gui.hwndCapture.is_invalid()
+                    && (gui.hwndCapture.is_invalid() || held == Some(gui.hwndCapture))
                     && gui.hwndMenuOwner.is_invalid()
                     && gui.hwndMoveSize.is_invalid()
                     && GetAncestor(gui.hwndFocus, GA_ROOT) == window
@@ -316,7 +320,10 @@ impl Guard {
             };
             ensure!(
                 GetLastInputInfo(&mut last).as_bool()
-                    && (1..=254).all(|vk| GetAsyncKeyState(vk) >= 0),
+                    && (1..=254).all(|vk| {
+                        (GetAsyncKeyState(vk) < 0)
+                            == (held.is_some() && vk == i32::from(VK_LBUTTON.0))
+                    }),
                 "Input state is unavailable or busy."
             );
             Ok(Self {
@@ -564,6 +571,7 @@ pub fn checked_controls(expected: &Snapshot) -> Result<Vec<Control>, String> {
 enum Plan {
     Keys(Vec<INPUT>),
     Pointer(Option<(f64, f64)>, Vec<INPUT>),
+    Drag([f64; 4]),
 }
 
 fn mouse(flags: MOUSE_EVENT_FLAGS, dx: i32, dy: i32, data: i32) -> INPUT {
@@ -595,10 +603,73 @@ fn stroke(vk: VIRTUAL_KEY, unit: u16, flags: KEYBD_EVENT_FLAGS) -> [INPUT; 2] {
     })
 }
 
+fn key_events(text: &str) -> Result<Vec<INPUT>> {
+    let text = text.to_ascii_lowercase();
+    let (name, modifiers): (_, &[VIRTUAL_KEY]) = match text.rsplit_once('+') {
+        None => (text.as_str(), &[]),
+        Some(("shift", name @ ("tab" | "home" | "end" | "left" | "right"))) => (name, &[VK_SHIFT]),
+        Some(("alt", dir @ ("left" | "right"))) => (dir, &[VK_MENU]),
+        Some((
+            "primary" | "ctrl",
+            name @ ("a" | "b" | "c" | "f" | "i" | "l" | "t" | "u" | "=" | "-" | "home" | "end"
+            | "tab" | "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9"),
+        )) => (name, &[VK_CONTROL]),
+        Some(("ctrl+shift" | "primary+shift", name @ ("left" | "right" | "tab" | "t"))) => {
+            (name, &[VK_CONTROL, VK_SHIFT])
+        }
+        _ => bail!("Unsupported chord."),
+    };
+    let vk = match name {
+        "enter" | "return" => VK_RETURN,
+        "escape" | "esc" => VK_ESCAPE,
+        "backspace" => VK_BACK,
+        "tab" => VK_TAB,
+        "space" => VK_SPACE,
+        "home" => VK_HOME,
+        "end" => VK_END,
+        "pageup" => VK_PRIOR,
+        "pagedown" => VK_NEXT,
+        "left" => VK_LEFT,
+        "right" => VK_RIGHT,
+        "up" => VK_UP,
+        "down" => VK_DOWN,
+        "delete" => VK_DELETE,
+        "=" => VK_OEM_PLUS,
+        "-" => VK_OEM_MINUS,
+        name if !modifiers.is_empty() && name.len() == 1 => {
+            VIRTUAL_KEY(u16::from(name.as_bytes()[0].to_ascii_uppercase()))
+        }
+        _ => bail!("Unsupported key."),
+    };
+    let flags = if matches!(
+        vk,
+        VK_HOME | VK_END | VK_PRIOR | VK_NEXT | VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN | VK_DELETE
+    ) {
+        KEYEVENTF_EXTENDEDKEY
+    } else {
+        KEYBD_EVENT_FLAGS(0)
+    };
+    let modifier = |&key| stroke(key, 0, KEYBD_EVENT_FLAGS(0));
+    Ok(modifiers
+        .iter()
+        .map(|key| modifier(key)[0])
+        .chain(stroke(vk, 0, flags))
+        .chain(modifiers.iter().rev().map(|key| modifier(key)[1]))
+        .collect())
+}
+
 fn plan(action: &Action) -> Result<Plan> {
     use Action::*;
     let (x, y, events) = match action {
-        Type { text } => {
+        Drag { x, y, to_x, to_y } => {
+            let points = [*x, *y, *to_x, *to_y];
+            ensure!(
+                points.iter().all(|n| (0.0..=1000.0).contains(n)),
+                "Invalid drag point."
+            );
+            return Ok(Plan::Drag(points));
+        }
+        Type { text } | Paste { text } => {
             ensure!(
                 !text.is_empty() && text.len() <= 512 && !text.chars().any(char::is_control),
                 "Type short printable text only."
@@ -609,17 +680,7 @@ fn plan(action: &Action) -> Result<Plan> {
                     .collect(),
             ));
         }
-        Press { text } => {
-            let vk = match text.as_str() {
-                "enter" => VK_RETURN,
-                "escape" => VK_ESCAPE,
-                "backspace" => VK_BACK,
-                "tab" => VK_TAB,
-                "space" => VK_SPACE,
-                _ => bail!("Unsupported key."),
-            };
-            return Ok(Plan::Keys(stroke(vk, 0, KEYBD_EVENT_FLAGS(0)).to_vec()));
-        }
+        Press { text } => return Ok(Plan::Keys(key_events(text)?)),
         Move { x, y } => (Some(*x), Some(*y), vec![]),
         Click { x, y } | RightClick { x, y } | DoubleClick { x, y } => {
             let (down, up) = if matches!(action, RightClick { .. }) {
@@ -743,12 +804,211 @@ impl Desktop {
     }
 }
 
+struct LeftContact(bool);
+
+impl LeftContact {
+    fn release(&mut self) -> Result<()> {
+        if std::mem::take(&mut self.0) {
+            let up = mouse(MOUSEEVENTF_LEFTUP, 0, 0, 0);
+            ensure!(
+                unsafe { SendInput(&[up], size_of::<INPUT>() as i32) } == 1,
+                "The left button could not be released. Check the desktop."
+            );
+        }
+        Ok(())
+    }
+}
+
+impl Drop for LeftContact {
+    fn drop(&mut self) {
+        let _ = self.release();
+    }
+}
+
+fn drag(
+    expected: &Snapshot,
+    controls: &[Control],
+    mut guard: Guard,
+    [x, y, to_x, to_y]: [f64; 4],
+    cancel: &AtomicBool,
+    started: Instant,
+) -> Result<()> {
+    let display = expected.display;
+    let rect = guard.displays[display].rect;
+    let frame = Frame::full(
+        FrameId(1),
+        DisplayId(display as u64 + 1),
+        DisplayEpoch(1),
+        1,
+        rect,
+        Some(expected.window.into()),
+    )
+    .map_err(anyhow::Error::msg)?;
+    let a = frame.grid_xy(x, y).context("Invalid drag start.")?;
+    let b = frame.grid_xy(to_x, to_y).context("Invalid drag end.")?;
+    let distance = a.x.abs_diff(b.x).max(a.y.abs_diff(b.y));
+    ensure!((4..=2048).contains(&distance), "Invalid drag distance.");
+    let steps = distance.div_ceil(12).max(2) as i32;
+    let source = unsafe { WindowFromPoint(POINT { x: a.x, y: a.y }) };
+    ensure!(
+        !source.is_invalid() && unsafe { GetSystemMetrics(SM_SWAPBUTTON) } == 0,
+        "Drag requires a standard left button."
+    );
+    let mut path = Vec::new();
+    let active = || -> Result<()> {
+        ensure!(
+            !cancel.load(Ordering::SeqCst) && started.elapsed() < Duration::from_secs(2),
+            "Drag interrupted or expired."
+        );
+        Ok(())
+    };
+    for i in 0..=steps {
+        active()?;
+        let p = DesktopPx {
+            x: a.x + (b.x - a.x) * i / steps,
+            y: a.y + (b.y - a.y) * i / steps,
+        };
+        let mut hits = controls
+            .iter()
+            .filter(|c| c.visible && (c.actionable || c.secure) && c.rect.contains(p));
+        let hit = hits.next();
+        ensure!(
+            hits.next().is_none()
+                && hit.is_none_or(|c| c.enabled && !c.secure)
+                && (hit.is_some() || (i != 0 && i != steps)),
+            "Unsafe drag path."
+        );
+        let id = hit.map(|c| c.id);
+        check_point(&guard, p, id)?;
+        let movement = unsafe {
+            mouse(
+                MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                absolute(
+                    p.x,
+                    GetSystemMetrics(SM_XVIRTUALSCREEN),
+                    GetSystemMetrics(SM_CXVIRTUALSCREEN),
+                )?,
+                absolute(
+                    p.y,
+                    GetSystemMetrics(SM_YVIRTUALSCREEN),
+                    GetSystemMetrics(SM_CYVIRTUALSCREEN),
+                )?,
+                0,
+            )
+        };
+        path.push((p, id, movement));
+    }
+    let mut contact = LeftContact(false);
+    for (p, id, movement) in path {
+        check_point(&guard, p, id)?;
+        let mut inject = |guard: &mut Guard, mut event: INPUT, down: bool| -> Result<()> {
+            let held = contact.0.then_some(source);
+            ensure!(
+                Guard::during_drag(display, held)? == *guard,
+                "Drag interrupted."
+            );
+            active()?;
+            // Stamp each contact so a later physical event cannot be adopted
+            // as our next baseline just because the pointer still matches.
+            let tick = unsafe { windows::Win32::System::SystemInformation::GetTickCount() };
+            ensure!(tick != 0, "No drag timestamp.");
+            unsafe {
+                event.Anonymous.mi.time = tick;
+            }
+            ensure!(
+                unsafe { SendInput(&[event], size_of::<INPUT>() as i32) } == 1,
+                "Drag blocked or incomplete."
+            );
+            contact.0 |= down;
+            guard.pointer = (p.x, p.y);
+            guard.last_input = tick;
+            ensure!(
+                Guard::during_drag(display, contact.0.then_some(source))? == *guard,
+                "Drag interrupted."
+            );
+            Ok(())
+        };
+        inject(&mut guard, movement, false)?;
+        if p == a {
+            ensure!(
+                control_map(&guard)? == controls && capture(rect)? == expected.image,
+                "Hover changed the reviewed target."
+            );
+            check_point(&guard, p, id)?;
+            ensure!(
+                unsafe { WindowFromPoint(POINT { x: p.x, y: p.y }) } == source,
+                "Drag source changed."
+            );
+            inject(&mut guard, mouse(MOUSEEVENTF_LEFTDOWN, 0, 0, 0), true)?;
+        }
+        check_point(&guard, p, id)?;
+        std::thread::sleep(Duration::from_millis(if super::super::cli::slow() {
+            7
+        } else {
+            3
+        }));
+    }
+    active()?;
+    ensure!(
+        Guard::during_drag(display, Some(source))? == guard,
+        "Drag interrupted."
+    );
+    contact.release()
+}
+
+fn release_incomplete(sent: &[INPUT]) {
+    // A short write can leave several chord modifiers down. Release only
+    // unmatched contacts from the accepted prefix, in reverse order.
+    let mut held = Vec::new();
+    for event in sent {
+        let mut up = *event;
+        if up.r#type == INPUT_KEYBOARD {
+            let mut key = unsafe { up.Anonymous.ki };
+            if key.dwFlags.contains(KEYEVENTF_KEYUP) {
+                held.pop();
+            } else {
+                key.dwFlags |= KEYEVENTF_KEYUP;
+                up.Anonymous.ki = key;
+                held.push(up);
+            }
+        } else if up.r#type == INPUT_MOUSE {
+            let mut mouse = unsafe { up.Anonymous.mi };
+            if mouse.dwFlags.contains(MOUSEEVENTF_LEFTDOWN) {
+                mouse.dwFlags = MOUSEEVENTF_LEFTUP;
+                up.Anonymous.mi = mouse;
+                held.push(up);
+            } else if mouse.dwFlags.contains(MOUSEEVENTF_LEFTUP) {
+                held.pop();
+            }
+        }
+    }
+    for up in held.into_iter().rev() {
+        unsafe { SendInput(&[up], size_of::<INPUT>() as i32) };
+    }
+}
+
 fn execute(expected: &Snapshot, action: &Action, cancel: &AtomicBool) -> Result<()> {
     let started = Instant::now();
     let _context = ThreadContext::enter()?;
     let plan = plan(action)?;
     let (fresh, controls, mut guard) = observe(Some(expected.display))?;
     ensure!(&fresh == expected, "Desktop changed since review.");
+    if let Action::Press { text } = action
+        && let Some((_, symbol @ ("=" | "-"))) = text.rsplit_once('+')
+    {
+        let layout = HKL(guard.layout as _);
+        let expected = if symbol == "=" {
+            VK_OEM_PLUS
+        } else {
+            VK_OEM_MINUS
+        };
+        // SAFETY: The layout belongs to the foreground thread checked again before SendInput.
+        let key = unsafe { VkKeyScanExW(u16::from(symbol.as_bytes()[0]), layout) };
+        ensure!(
+            key == expected.0 as i16,
+            "Unsupported zoom shortcut on this layout."
+        );
+    }
     let send = |g: &Guard, events: &[INPUT]| -> Result<()> {
         ensure!(Guard::read(expected.display)? == *g, "Input interrupted.");
         ensure!(
@@ -758,6 +1018,9 @@ fn execute(expected: &Snapshot, action: &Action, cancel: &AtomicBool) -> Result<
         // Submit balanced down/up events together. A short write may have effects;
         // report it once, never replay or attempt an alternative injection path.
         let sent = unsafe { SendInput(events, size_of::<INPUT>() as i32) };
+        if (sent as usize) < events.len() {
+            release_incomplete(&events[..sent as usize]);
+        }
         ensure!(
             sent as usize == events.len(),
             "Input blocked or incomplete. Check the desktop."
@@ -765,13 +1028,15 @@ fn execute(expected: &Snapshot, action: &Action, cancel: &AtomicBool) -> Result<
         Ok(())
     };
     match plan {
+        Plan::Drag(points) => drag(expected, &controls, guard, points, cancel, started)?,
         Plan::Keys(events) => {
             let focus = controls.iter().find(|c| c.focused).context("No focus.")?;
             ensure!(
                 focus.enabled
                     && focus.actionable
                     && !focus.secure
-                    && (!matches!(action, Action::Type { .. }) || focus.role == "edit"),
+                    && (!matches!(action, Action::Type { .. } | Action::Paste { .. })
+                        || focus.role == "edit"),
                 "Not a supported focused control."
             );
             let live = unsafe { automation()?.GetFocusedElement()? };

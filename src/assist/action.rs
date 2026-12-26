@@ -222,6 +222,7 @@ const APPS: &[&str] = &[
     "word",
     "excel",
     "teams",
+    "whatsapp",
     "vscode",
 ];
 
@@ -233,9 +234,9 @@ pub(super) fn app_id(text: &str) -> Option<&'static str> {
         .join(" ")
         .to_ascii_lowercase();
     let id = match name.strip_suffix(".app").unwrap_or(&name) {
-        #[cfg(target_os = "linux")]
+        #[cfg(not(target_os = "macos"))]
         "safari" | "default browser" | "photo booth" => return None,
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "macos")]
         "safari" | "default browser" => "browser",
         "web browser" => "browser",
         "google chrome" => "chrome",
@@ -246,7 +247,7 @@ pub(super) fn app_id(text: &str) -> Option<&'static str> {
         "visual studio code" | "vs code" => "vscode",
         "finder" | "file explorer" => "files",
         "system settings" | "system preferences" => "settings",
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "macos")]
         "photo booth" => "camera",
         "apple music" => "music",
         other => other,

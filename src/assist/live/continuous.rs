@@ -13,7 +13,7 @@ pub(super) fn duplex(
     seconds: u8,
     reviewed_destination: &str,
     device: cpal::DeviceId,
-    output: &cpal::DeviceId,
+    output: &settings::Output,
     ready: impl FnOnce() -> Result<(), String>,
 ) -> Result<String, String> {
     if !(1..=30).contains(&seconds) {

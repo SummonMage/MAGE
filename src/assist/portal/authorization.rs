@@ -11,6 +11,7 @@ use std::{
 };
 
 use super::super::check;
+use super::super::record::stream::{Audio, Recording};
 use super::preview::Preview;
 
 pub(crate) fn stream(
@@ -43,7 +44,8 @@ pub(crate) fn stream(
     let mut observer = super::pixels::observe::Observer::default();
     #[cfg(feature = "assist-ocr")]
     let mut classifier = StreamClassifier::default();
-    crate::runtime::block_on(share(preview.duration, |image| {
+    let source = SourceType::Monitor;
+    crate::runtime::block_on(share(preview.duration, source, None, &|_| false, |image| {
         #[cfg(feature = "assist-ocr")]
         classifier.poll(progress)?;
         observer.accept(image, |image, region| {
@@ -126,34 +128,104 @@ pub(crate) fn record(
     review: &dyn Fn(String) -> bool,
     progress: &dyn Fn(String) -> bool,
 ) -> Result<String, String> {
+    reviewed_recording(text, review, |(mut clip, audio)| {
+        let duration = clip.duration();
+        let mut pcm = Vec::new();
+        let audio = audio.map(|choice| (choice, &mut pcm));
+        let source = if clip.window {
+            SourceType::Window
+        } else {
+            SourceType::Monitor
+        };
+        let target = clip.target();
+        let track = match clip.audio {
+            None => String::new(),
+            Some(Audio::Microphone) => " and microphone".into(),
+            Some(Audio::System { sink_serial }) => {
+                format!(" and system audio from output {sink_serial}")
+            }
+        };
+        let closed = crate::runtime::block_on(share(duration, source, audio, review, |image| {
+            anyhow::ensure!(
+                progress(format!(
+                    "Recording {target}{track} for up to {}s. Stop to discard.",
+                    duration.as_secs()
+                )),
+                "Viewer closed."
+            );
+            clip.push(image)
+                .map(|_| super::pixels::PERIOD)
+                .map_err(anyhow::Error::msg)
+        }));
+        check()?;
+        if clip.audio.is_some() {
+            clip.finish_with_audio(root, closed, progress, &pcm)
+        } else {
+            clip.finish(root, closed, progress)
+        }
+    })
+}
+
+enum ReviewedAudio {
+    #[cfg(all(feature = "assist-webm", feature = "assist-audio"))]
+    Microphone(super::super::speak::settings::Route),
+    System {
+        sink_serial: u64,
+    },
+}
+
+fn reviewed_recording(
+    text: &str,
+    review: &dyn Fn(String) -> bool,
+    capture: impl FnOnce((Recording, Option<ReviewedAudio>)) -> Result<String, String>,
+) -> Result<String, String> {
     check()?;
-    let mut clip = super::super::record::stream::Recording::parse(text)?;
+    let clip = Recording::parse(text)?;
     let started = Instant::now();
     if !review(clip.review()) || started.elapsed() > Duration::from_secs(30) {
         return Err("Review declined or expired.".into());
     }
     check()?;
-    let duration = clip.duration();
-    let closed = crate::runtime::block_on(share(duration, |image| {
-        anyhow::ensure!(
-            progress(format!(
-                "Recording Wayland monitor for up to {}s. Stop to discard.",
-                duration.as_secs()
-            )),
-            "Viewer closed."
-        );
-        clip.push(image)
-            .map(|_| super::pixels::PERIOD)
-            .map_err(anyhow::Error::msg)
-    }));
-    check()?;
-    clip.finish(root, closed, progress)
+    let reviewed = if let Some(audio) = clip.audio {
+        let seconds = clip.duration().as_secs();
+        let (source, prompt) = match audio {
+            #[cfg(all(feature = "assist-webm", feature = "assist-audio"))]
+            Audio::Microphone => {
+                let route = super::super::speak::settings::input()?;
+                let prompt = format!(
+                    "Also record the configured or default microphone ({route}) for up to {seconds}s and save its audio in this local WebM? Declining cancels the entire recording."
+                );
+                (ReviewedAudio::Microphone(route), prompt)
+            }
+            #[cfg(not(all(feature = "assist-webm", feature = "assist-audio")))]
+            Audio::Microphone => {
+                return Err("Microphone recording requires assist-webm and assist-audio.".into());
+            }
+            Audio::System { sink_serial } => (
+                ReviewedAudio::System { sink_serial },
+                format!(
+                    "Also record system audio from the monitor of PipeWire output serial {sink_serial} for up to {seconds}s in this local WebM? This includes all applications and notifications playing there, even when sharing one window. No microphone input will be opened. Declining cancels the entire recording."
+                ),
+            ),
+        };
+        if !review(prompt) || started.elapsed() > Duration::from_secs(30) {
+            return Err("Audio review declined or expired.".into());
+        }
+        check()?;
+        Some(source)
+    } else {
+        None
+    };
+    capture((clip, reviewed))
 }
 
 // Never retain the probe's RemoteDesktop permission. A fresh ScreenCast
 // session owns this selection, its revocation subscription and its remote.
 async fn share(
     duration: Duration,
+    source: SourceType,
+    audio: Option<(ReviewedAudio, &mut Vec<i16>)>,
+    review: &dyn Fn(String) -> bool,
     deliver: impl FnMut(image::RgbaImage) -> anyhow::Result<Duration>,
 ) -> Result<(), String> {
     let (cast, session) = bounded(async {
@@ -180,14 +252,14 @@ async fn share(
             cast.select_sources(
                 &session,
                 CursorMode::Hidden,
-                SourceType::Monitor.into(),
+                source.into(),
                 false,
                 None,
                 PersistMode::DoNot,
             )
             .await
             .and_then(|request| request.response())
-            .map_err(|_| "Portal monitor request declined or unavailable.")?;
+            .map_err(|_| "Portal sharing request declined or unavailable.")?;
             check()?;
             let grant = cast
                 .start(&session, None)
@@ -196,21 +268,69 @@ async fn share(
                 .map_err(|_| "Portal authorization declined or unavailable.")?;
             check()?;
             if grant.restore_token().is_some() {
-                return Err("Expected temporary monitor permission only.".into());
+                return Err("Expected temporary sharing permission only.".into());
             }
-            let node = validate_monitor(grant.streams().iter().map(Monitor::from))?;
+            let streams = grant.streams().iter().map(Monitor::from);
+            let node = match source {
+                SourceType::Window => validate_window(streams)?,
+                SourceType::Monitor => validate_monitor(streams)?,
+                _ => return Err("Unsupported portal source.".into()),
+            };
             let remote = cast
                 .open_pipe_wire_remote(&session)
                 .await
                 .map_err(|_| "Cannot open the authorized PipeWire remote.")?;
             let socket = remote.try_clone().map_err(|_| "Cannot watch PipeWire.")?;
-            super::pixels::receive_continuous(socket, node, remote, duration, deliver)
+            #[cfg(feature = "assist-webm")]
+            let guard = remote.try_clone().map_err(|_| "Cannot watch PipeWire.")?;
+            let clock = super::pixels::AudioClock::default();
+            let timed = audio.is_some();
+            #[cfg(feature = "assist-webm")]
+            let needs_confirmation = matches!(&audio, Some((ReviewedAudio::System { .. }, _)));
+            #[cfg(not(feature = "assist-webm"))]
+            let needs_confirmation = {
+                let _ = review;
+                false
+            };
+            if !needs_confirmation {
+                clock.allow_video();
+            }
+            let video = async {
+                clock.wait_for_review().await;
+                check()?;
+                super::pixels::receive_continuous(
+                    socket, node, remote, duration, timed.then_some(&clock), deliver,
+                )
                 .await
                 .map_err(|error| {
                     check()
                         .err()
                         .unwrap_or_else(|| super::pixels::diagnostic(&error))
                 })
+            };
+            #[cfg(feature = "assist-webm")]
+            if let Some((source, pcm)) = audio {
+                // Keep both tracks inside the revocation and timeout guards.
+                let capture = async {
+                    check()?;
+                    match source {
+                        #[cfg(all(feature = "assist-webm", feature = "assist-audio"))]
+                        ReviewedAudio::Microphone(route) => {
+                            clock.wait_for_video().await;
+                            check()?;
+                            super::pixels::microphone(duration, pcm, route, &clock).await
+                        }
+                        ReviewedAudio::System { sink_serial } => {
+                            super::registry::monitor::capture(&guard, sink_serial, duration, pcm, review, &clock)
+                                .await
+                                .map_err(|_| "Cannot verify or record the selected PipeWire output monitor. Recording discarded.".to_string())
+                        }
+                    }
+                };
+                tokio::try_join!(video, capture)?;
+                return Ok(());
+            }
+            video.await
         })
         .await
     })
@@ -527,6 +647,26 @@ fn validate(
     validate_monitor(streams).map(|_| ())
 }
 
+// Windows need not have a compositor position. Never use this grant for pointer binding.
+fn validate_window(mut streams: impl Iterator<Item = Monitor>) -> Result<u32, String> {
+    let Some(Monitor {
+        source: Some(SourceType::Window),
+        node,
+        size,
+        ..
+    }) = streams.next()
+    else {
+        return Err("Expected an identified window stream.".into());
+    };
+    if streams.next().is_some()
+        || matches!(node, 0 | u32::MAX)
+        || size.is_some_and(|(width, height)| width <= 0 || height <= 0)
+    {
+        return Err("Invalid or ambiguous portal window stream.".into());
+    }
+    Ok(node)
+}
+
 fn validate_monitor(mut streams: impl Iterator<Item = Monitor>) -> Result<u32, String> {
     let Some(Monitor {
         source: Some(SourceType::Monitor),
@@ -570,6 +710,33 @@ mod tests {
         classifier.started = Some(Instant::now());
         classifier.submit(&frame, (0, 0, 64, 64)).unwrap();
         assert!(classifier.pending.is_none());
+    }
+
+    #[test]
+    fn microphone_requires_two_approvals_before_either_device() {
+        for allow_monitor in [false, true] {
+            let prompts = std::cell::RefCell::new(Vec::new());
+            let result = reviewed_recording(
+                "webm mic 2",
+                &|prompt| {
+                    prompts.borrow_mut().push(prompt);
+                    allow_monitor && prompts.borrow().len() == 1
+                },
+                |_| panic!("A declined recording must not reach the portal or microphone."),
+            );
+            assert!(result.is_err());
+            let prompts = prompts.into_inner();
+            if cfg!(all(feature = "assist-webm", feature = "assist-audio")) {
+                assert_eq!(prompts.len(), if allow_monitor { 2 } else { 1 });
+                assert!(prompts[0].contains("monitor"));
+                if allow_monitor {
+                    assert!(prompts[1].contains("default microphone"));
+                    assert!(prompts[1].contains("2s"));
+                }
+            } else {
+                assert!(prompts.is_empty());
+            }
+        }
     }
 
     #[test]

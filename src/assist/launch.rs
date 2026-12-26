@@ -41,24 +41,19 @@ pub(super) fn destination(app: &str) -> Option<&'static str> {
     })
 }
 
-fn discover(name: &'static str) -> Result<Connection, String> {
+fn discover() -> Result<(Connection, Vec<String>), String> {
     let connection = Builder::session()
         .and_then(|builder| builder.method_timeout(Duration::from_secs(5)).build())
         .map_err(|e| e.to_string())?;
     let bus = DBusProxy::new(&connection).map_err(|e| e.to_string())?;
     let names = bus.list_activatable_names().map_err(|e| e.to_string())?;
-    if names.iter().any(|n| n.as_str() == name)
-        || bus
-            .name_has_owner(name.try_into().map_err(|_| "Invalid application ID.")?)
-            .map_err(|e| e.to_string())?
-    {
-        Ok(connection)
-    } else {
-        Err("The application is unavailable on the session bus.".into())
-    }
+    let running = bus.list_names().map_err(|e| e.to_string())?;
+    let mut ids: Vec<_> = names.iter().map(|n| n.as_str().to_owned()).collect();
+    ids.extend(running.iter().map(|n| n.as_str().to_owned()));
+    Ok((connection, ids))
 }
 
-fn connect(name: &'static str) -> Result<Connection, String> {
+fn catalog() -> Result<(Connection, Vec<String>), String> {
     // Method timeouts do not cover the bus handshake. A stalled worker can
     // only query the bus, never activate an app after the caller times out.
     static BUSY: AtomicBool = AtomicBool::new(false);
@@ -68,7 +63,7 @@ fn connect(name: &'static str) -> Result<Connection, String> {
     let (tx, rx) = mpsc::channel();
     std::thread::Builder::new()
         .spawn(move || {
-            let result = discover(name);
+            let result = discover();
             BUSY.store(false, Ordering::Release);
             let _ = tx.send(result);
         })
@@ -78,6 +73,35 @@ fn connect(name: &'static str) -> Result<Connection, String> {
         })?;
     rx.recv_timeout(Duration::from_secs(1))
         .map_err(|_| "Application discovery timed out.")?
+}
+
+fn connect(name: &'static str) -> Result<Connection, String> {
+    let (connection, names) = catalog()?;
+    if !names.iter().any(|item| item == name) {
+        return Err("The application is unavailable on the session bus.".into());
+    }
+    Ok(connection)
+}
+
+/// Listing never activates a service or returns arbitrary bus names to a caller.
+pub(super) fn installed() -> Result<Vec<&'static str>, String> {
+    let (_, names) = catalog()?;
+    let present = |name: &str| names.iter().any(|item| item == name);
+    let mut apps: Vec<_> = TARGETS
+        .iter()
+        .filter_map(|&(id, name)| (present(name) && destination(id) == Some(name)).then_some(id))
+        .collect();
+    if present(FILE_MANAGER) {
+        apps.extend(
+            super::action::FOLDERS
+                .iter()
+                .copied()
+                .filter(|id| folder(id).is_some_and(|entry| entry.is_ok())),
+        );
+    }
+    apps.sort_unstable();
+    apps.dedup();
+    Ok(apps)
 }
 
 pub fn available(app: &str) -> bool {

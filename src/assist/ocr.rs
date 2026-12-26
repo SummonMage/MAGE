@@ -1,9 +1,9 @@
 //! Read-only text evidence from a single capture. No downloads or project settings.
+use super::models::{Bundle, Graph};
 use super::{frame::Rect, targeting::OcrLabel};
 use image::RgbaImage;
 use ocrs::{ImageSource, OcrEngine, OcrEngineParams, TextItem};
 use serde::Deserialize;
-use sha2::{Digest, Sha256};
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -20,6 +20,7 @@ struct Settings {
     detection_sha256: String,
     recognition_model: PathBuf,
     recognition_sha256: String,
+    license: Option<String>,
 }
 
 fn read(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
@@ -53,19 +54,24 @@ fn settings() -> Result<Settings, String> {
         })
 }
 
-fn model(path: &Path, pin: &str) -> Result<rten::Model, String> {
-    if !path.is_absolute() {
-        return Err("OCR model paths must be absolute.".into());
-    }
-    let expected = hex::decode(pin).map_err(|_| "Invalid OCR model SHA-256.")?;
-    if expected.len() != 32 {
-        return Err("Invalid OCR model SHA-256.".into());
-    }
-    // Load exactly the bytes verified, without reopening the path.
-    let bytes = read(path, MAX_MODEL)?;
-    if Sha256::digest(&bytes)[..] != expected[..] {
-        return Err("OCR model SHA-256 mismatch.".into());
-    }
+pub(super) fn bundle() -> Result<Bundle<2>, String> {
+    let cfg = settings()?;
+    Ok(Bundle {
+        name: "ocr",
+        license: cfg.license,
+        graphs: [
+            Graph::new(&cfg.detection_model, None, MAX_MODEL, &cfg.detection_sha256)?,
+            Graph::new(
+                &cfg.recognition_model,
+                None,
+                MAX_MODEL,
+                &cfg.recognition_sha256,
+            )?,
+        ],
+    })
+}
+
+fn model(bytes: Vec<u8>) -> Result<rten::Model, String> {
     rten::Model::load(bytes).map_err(|_| "Invalid RTen OCR model.".into())
 }
 
@@ -106,11 +112,10 @@ fn recognize(
     origin: (i32, i32),
     start: Instant,
 ) -> Result<Vec<OcrLabel>, String> {
-    let cfg = settings()?;
+    let [detection, recognition] = bundle()?.load(|| check(start))?;
+    let detection = model(detection)?;
     check(start)?;
-    let detection = model(&cfg.detection_model, &cfg.detection_sha256)?;
-    check(start)?;
-    let recognition = model(&cfg.recognition_model, &cfg.recognition_sha256)?;
+    let recognition = model(recognition)?;
     let engine = OcrEngine::new(OcrEngineParams {
         detection_model: Some(detection),
         recognition_model: Some(recognition),
@@ -141,9 +146,33 @@ fn recognize(
             let rect = absolute(line.bounding_rect().tlbr(), image.dimensions(), origin)
                 .ok_or("Invalid OCR coordinates.")?;
             labels.push(OcrLabel { text, rect });
+            // Keep whole-line matches, but locate each word of a multi-word
+            // line at its own bounds. Repeated words must remain ambiguous.
+            if line.words().nth(1).is_some() {
+                for word in line.words() {
+                    let rect = absolute(word.bounding_rect().tlbr(), image.dimensions(), origin)
+                        .ok_or("Invalid OCR coordinates.")?;
+                    labels.push(OcrLabel {
+                        text: word.to_string(),
+                        rect,
+                    });
+                }
+            }
+            if labels.len() > 2048 {
+                return Err(TOO_LARGE.into());
+            }
         }
     }
     Ok(labels)
+}
+
+pub fn exact(labels: &[OcrLabel], name: &str) -> Result<Rect, &'static str> {
+    let mut found = labels.iter().filter(|l| l.text.eq_ignore_ascii_case(name));
+    let label = found.next().ok_or("No exact text match.")?;
+    if found.next().is_some() {
+        return Err("Ambiguous text match.");
+    }
+    Ok(label.rect)
 }
 
 pub fn labels(image: &RgbaImage, origin: (i32, i32)) -> Result<Vec<OcrLabel>, String> {
@@ -189,6 +218,7 @@ pub fn labels(image: &RgbaImage, origin: (i32, i32)) -> Result<Vec<OcrLabel>, St
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sha2::{Digest, Sha256};
 
     #[test]
     fn clips_before_translating_to_desktop() {
@@ -208,12 +238,17 @@ mod tests {
 
     #[test]
     fn checks_pin_before_parsing_model() {
+        let model = |path: &Path, pin: &str| {
+            Graph::new(path, None, MAX_MODEL, pin)?
+                .source_bytes()
+                .and_then(model)
+        };
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
         assert!(model(Path::new("relative.rten"), "").is_err());
         assert!(model(&path, "").is_err());
         assert_eq!(
             model(&path, &"00".repeat(32)).err().as_deref(),
-            Some("OCR model SHA-256 mismatch.")
+            Some("Model size or SHA-256 mismatch.")
         );
         let pin = hex::encode(Sha256::digest(std::fs::read(&path).unwrap()));
         assert_eq!(

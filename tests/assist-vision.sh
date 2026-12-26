@@ -94,3 +94,18 @@ for _ in {1..100}; do [[ -s label-ready ]] && break; kill -0 "$form"; sleep .05;
 test -s label-ready
 "$bin" assist --json 'read Continue' | tee mark
 jq -es 'any(.[]; .source=="ocr" and .x>440 and .x<560 and .y>440 and .y<560)' mark
+kill "$form"
+wait "$form" || :
+"${magick[0]}" -size 512x512 xc:white -font "${font[0]}" -pointsize 32 -fill black -gravity center -annotate 0 'Save and Save' -depth 8 bgra:words.raw
+./show <words.raw >words-ready &
+form=$!
+for _ in {1..100}; do [[ -s words-ready ]] && break; kill -0 "$form"; sleep .05; done
+test -s words-ready
+"$bin" assist --json 'read Save and Save' | jq -es 'any(.[]; .source=="ocr")'
+"$bin" assist --json 'read and' | jq -es 'any(.[]; .source=="ocr" and .x>440 and .x<560)'
+if "$bin" assist --json 'read Save' >duplicate; then
+    echo 'Repeated words must not produce a mark.' >&2
+    exit 1
+fi
+# The JSON interface deliberately redacts the underlying OCR failure.
+jq -es 'all(.[]; .type!="mark") and any(.[]; .type=="error" and .code=="request_failed")' duplicate

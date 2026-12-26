@@ -109,9 +109,15 @@ static bool describe(const struct assist_review *r) {
 		break;
 	}
 	case ASSIST_SCROLL:
-		n = snprintf(s, size, "Scroll %s %d steps", r->steps > 0 ? "down" : "up",
-			abs(r->steps));
+	case ASSIST_HORIZONTAL_SCROLL: {
+		if (!r->steps || r->steps < -10 || r->steps > 10) {
+			return false;
+		}
+		const char *direction = r->action == ASSIST_SCROLL ?
+			(r->steps > 0 ? "down" : "up") : (r->steps > 0 ? "right" : "left");
+		n = snprintf(s, size, "Scroll %s %d steps", direction, abs(r->steps));
 		break;
+	}
 	case ASSIST_TEXT:
 		if (!r->text[0] || r->text[32] ||
 				strspn(r->text, "abcdefghijklmnopqrstuvwxyz0123456789 ") != strlen(r->text)) {

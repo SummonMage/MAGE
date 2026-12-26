@@ -15,6 +15,126 @@ mod mux;
 #[cfg(target_os = "linux")]
 pub(super) mod stream;
 
+// A dedicated connection owns the badge, so every exit from recording removes it.
+#[cfg(target_os = "linux")]
+pub(super) struct Indicator {
+    conn: x11rb::rust_connection::RustConnection,
+    window: u32,
+    gc: u32,
+    started: Instant,
+    seconds: u8,
+}
+
+#[cfg(target_os = "linux")]
+impl Indicator {
+    pub(super) fn show(origin: (i32, i32), size: (u32, u32), seconds: u8) -> Result<Self, String> {
+        let mut badge = Self::create(origin, size, seconds)
+            .map_err(|e| format!("Cannot show recording indicator: {e}"))?;
+        badge.update()?;
+        Ok(badge)
+    }
+
+    fn create(origin: (i32, i32), size: (u32, u32), seconds: u8) -> anyhow::Result<Self> {
+        use x11rb::connection::Connection;
+        use x11rb::protocol::shape::{ConnectionExt as _, SK, SO};
+        use x11rb::protocol::xproto::*;
+        use x11rb::wrapper::ConnectionExt as _;
+
+        const WIDTH: u16 = 108;
+        const HEIGHT: u16 = 26;
+        const RED: u32 = 0xc51b36;
+        let (conn, index) = x11rb::connect(None)?;
+        let root = &conn.setup().roots[index];
+        let version = conn.shape_query_version()?.reply()?;
+        anyhow::ensure!(
+            (version.major_version, version.minor_version) >= (1, 1),
+            "X11 input shapes are unavailable."
+        );
+        anyhow::ensure!(
+            size.0 >= u32::from(WIDTH) && size.1 >= u32::from(HEIGHT),
+            "Display too small for the recording indicator."
+        );
+        let window = conn.generate_id()?;
+        conn.create_window(
+            root.root_depth,
+            window,
+            root.root,
+            (i64::from(origin.0) + i64::from(size.0) - i64::from(WIDTH)).try_into()?,
+            origin.1.try_into()?,
+            WIDTH,
+            HEIGHT,
+            0,
+            WindowClass::INPUT_OUTPUT,
+            root.root_visual,
+            &CreateWindowAux::new()
+                .override_redirect(1)
+                .background_pixel(RED),
+        )?
+        .check()?;
+        conn.change_property8(
+            PropMode::REPLACE,
+            window,
+            AtomEnum::WM_NAME,
+            AtomEnum::STRING,
+            b"MAGE Assist recording",
+        )?
+        .check()?;
+        // Keep the badge out of hit testing, even over application controls.
+        conn.shape_rectangles(
+            SO::SET,
+            SK::INPUT,
+            ClipOrdering::UNSORTED,
+            window,
+            0,
+            0,
+            &[],
+        )?
+        .check()?;
+        let font = conn.generate_id()?;
+        conn.open_font(font, b"fixed")?.check()?;
+        let gc = conn.generate_id()?;
+        conn.create_gc(
+            gc,
+            window,
+            &CreateGCAux::new()
+                .font(font)
+                .foreground(root.white_pixel)
+                .background(RED),
+        )?
+        .check()?;
+        conn.map_window(window)?.check()?;
+        Ok(Self {
+            conn,
+            window,
+            gc,
+            started: Instant::now(),
+            seconds,
+        })
+    }
+
+    pub(super) fn update(&mut self) -> Result<(), String> {
+        self.draw()
+            .map_err(|e| format!("Cannot update recording indicator: {e}"))
+    }
+
+    fn draw(&self) -> anyhow::Result<()> {
+        use x11rb::protocol::xproto::{ConfigureWindowAux, ConnectionExt as _, StackMode};
+
+        let left = u64::from(self.seconds).saturating_sub(self.started.elapsed().as_secs());
+        let label = format!("MAGE REC  {left:2}s");
+        self.conn
+            .configure_window(
+                self.window,
+                &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
+            )?
+            .check()?;
+        self.conn
+            .image_text8(self.window, self.gc, 15, 17, label.as_bytes())?
+            .check()?;
+        Ok(())
+    }
+}
+
 fn check_cancelled() -> Result<(), String> {
     if super::cancelled() {
         Err("Recording cancelled.".into())
@@ -83,7 +203,7 @@ fn save_error(e: io::Error) -> String {
 }
 
 #[cfg(unix)]
-struct DirectoryLock(File);
+pub(super) struct DirectoryLock(pub(super) File);
 
 #[cfg(unix)]
 impl Drop for DirectoryLock {
@@ -96,7 +216,7 @@ impl Drop for DirectoryLock {
 }
 
 #[cfg(unix)]
-fn lock_directory(dir: &Path) -> io::Result<DirectoryLock> {
+pub(super) fn lock_directory(dir: &Path) -> io::Result<DirectoryLock> {
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
@@ -212,7 +332,11 @@ pub(super) fn manage(
             .symlink_metadata()
             .map_err(|_| "Recording not found.")?;
         // SAFETY: geteuid has no preconditions.
-        if !m.is_file() || m.uid() != unsafe { libc::geteuid() } || m.mode() & 0o077 != 0 {
+        if !m.is_file()
+            || m.nlink() != 1
+            || m.uid() != unsafe { libc::geteuid() }
+            || m.mode() & 0o077 != 0
+        {
             return Err("Not a private recording.");
         }
         Ok(m)

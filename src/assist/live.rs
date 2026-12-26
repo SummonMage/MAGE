@@ -16,35 +16,43 @@ const INVALID: &str = "Unexpected live voice response.";
 const MAX_FRAME: usize = 256 * 1024;
 const MAX_SAMPLES: usize = 24_000 * 30;
 mod continuous;
-use super::speech;
+use super::{speak::settings, speech};
 
 const PLAYBACK_GAP: &str = "Live playback interrupted. Start a new session.";
+
+#[derive(PartialEq, Eq)]
+pub(super) struct Routes {
+    input: settings::Route,
+    output: settings::Output,
+}
+
+impl std::fmt::Display for Routes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Microphone: {}; playback: {}.", self.input, self.output)
+    }
+}
+
+pub(super) fn routes() -> Result<Routes, String> {
+    Ok(Routes {
+        input: settings::input()?,
+        output: settings::live_output()?,
+    })
+}
 
 pub(super) fn reviewed(
     seconds: u8,
     destination: &str,
     duplex: bool,
+    expected: &Routes,
     review: impl Fn(String) -> bool,
     progress: impl Fn(String) -> bool,
 ) -> Result<String, String> {
-    use cpal::traits::{DeviceTrait, HostTrait};
-    let device = cpal::default_host()
-        .default_input_device()
-        .ok_or("No default microphone is available.")?
-        .id()
-        .map_err(|_| "Cannot identify the microphone.")?;
-    let output = cpal::default_host()
-        .default_output_device()
-        .ok_or("No default audio output.")?
-        .id()
-        .map_err(|_| "Cannot identify audio output.")?;
     fresh_session(seconds, destination, review, || {
-        let host = cpal::default_host();
-        let input_id = host.default_input_device().and_then(|d| d.id().ok());
-        let output_id = host.default_output_device().and_then(|d| d.id().ok());
-        if input_id.as_ref() != Some(&device) || output_id.as_ref() != Some(&output) {
+        if routes()? != *expected {
             return Err("Audio device changed. Review it again.".into());
         }
+        let device = expected.input.id.clone();
+        let output = &expected.output;
         let message = if duplex {
             format!(
                 "Duplex · microphone active for up to {seconds}s including playback. Stop cancels."
@@ -59,9 +67,9 @@ pub(super) fn reviewed(
                 .ok_or_else(|| "Voice client closed.".to_owned())
         };
         if duplex {
-            continuous::duplex(seconds, destination, device.clone(), &output, ready)
+            continuous::duplex(seconds, destination, device, output, ready)
         } else {
-            converse(seconds, destination, device.clone(), &output, ready)
+            converse(seconds, destination, device, output, ready)
         }
     })
 }
@@ -107,7 +115,7 @@ fn converse(
     seconds: u8,
     reviewed: &str,
     device: cpal::DeviceId,
-    output: &cpal::DeviceId,
+    output: &settings::Output,
     ready: impl FnOnce() -> Result<(), String>,
 ) -> Result<String, String> {
     if !(1..=10).contains(&seconds) {
@@ -469,6 +477,7 @@ mod tests {
                 1,
                 &destination,
                 duplex,
+                &routes().unwrap(),
                 |prompt| {
                     assert!(prompt.contains(&destination));
                     assert!(speech::SESSION.try_lock().is_ok());

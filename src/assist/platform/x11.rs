@@ -1,4 +1,6 @@
 use super::{Action, AtomicBool, Snapshot};
+mod numbers;
+pub(crate) use numbers::NumberOverlay;
 mod paste;
 use anyhow::{Context, Result, bail, ensure};
 use image::RgbaImage;
@@ -963,7 +965,14 @@ impl Desktop {
             self.synthetic.is_some() && Sources::query(&self.conn)? == self.synthetic,
             "XTEST input is unavailable or devices changed"
         );
-        let plan = self.plan(action)?;
+        // Never take a populated selection away from its owner. Resolve every
+        // character before the first key; a failed plan must not paste a prefix.
+        let direct = matches!(action, Action::Paste { .. }) && paste::occupied(&self.conn)?;
+        let resolve = || match action {
+            Action::Paste { text } if direct => self.typing(text),
+            _ => self.plan(action),
+        };
+        let plan = resolve()?;
         // XKB encodes the group above the button and modifier bits.
         let group_bits = match &plan {
             Plan::Keys(group, _) => u16::from(*group) << 13,
@@ -980,7 +989,7 @@ impl Desktop {
         let reviewed = &plan;
         let dragging = Cell::new(false);
         let guard = |held: &[Modifier]| -> Result<()> {
-            ensure!(&self.plan(action)? == reviewed, "keyboard map changed");
+            ensure!(&resolve()? == reviewed, "keyboard map changed");
             // QueryPointer does not report held non-modifier keys. Only our
             // own modifiers may be down between the parts of a chord.
             ensure!(
@@ -1052,7 +1061,9 @@ impl Desktop {
         };
         match plan.clone() {
             Plan::Keys(_, keys) => {
-                let mut selection = if let Action::Paste { text } = action {
+                let mut selection = if let Action::Paste { text } = action
+                    && !direct
+                {
                     guard(&[])?;
                     let owner = paste::Paste::claim(
                         &self.conn,
@@ -1103,12 +1114,11 @@ impl Desktop {
                     (axis(x, end.0), axis(y, end.1))
                 };
                 for i in 0..=steps {
-                    if slow {
-                        guard(&[])?;
-                    }
+                    guard(&[])?;
                     let (x, y) = position(i);
                     self.hit(s, x, y)?;
                 }
+                guard(&[])?;
                 approach(x, y)?;
                 verify((x, y))?;
                 // Even a lost press acknowledgement can mean the button is down.

@@ -6,7 +6,7 @@ use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-const USAGE: &str = "Expected sway click, scroll ±1..10, text (1–32 lowercase ASCII letters, digits or spaces), drag DX DY (at most 256 pixels per axis), or key CODE (plain evdev letter, digit or space).";
+const USAGE: &str = "Expected sway click, scroll ±1..10, scroll up|down|left|right 1..10, text (1–32 lowercase ASCII letters, digits or spaces), drag DX DY (at most 256 pixels per axis), or key (a–z, space or plain evdev letter, digit or space code).";
 const TICK: Duration = Duration::from_millis(50);
 const FLAGS: i32 = libc::SOCK_SEQPACKET | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC;
 pub(super) const UNKNOWN: &str =
@@ -19,13 +19,28 @@ fn parse(command: &str) -> Result<(String, Vec<u8>), String> {
         let mut parts = command.split_ascii_whitespace();
         let action = match parts.next() {
             Some("click") => Action::Click,
-            Some("scroll") => match parts.next().and_then(|n| n.parse().ok()) {
-                Some(n @ (-10..=-1 | 1..=10)) => Action::Scroll(n),
-                _ => return Err(USAGE.into()),
-            },
-            Some("key") => match parts.next().and_then(|n| n.parse().ok()) {
-                Some(n @ (2..=11 | 16..=25 | 30..=38 | 44..=50 | 57)) => Action::Key(n),
-                _ => return Err(USAGE.into()),
+            Some("scroll") => {
+                let direction = parts.next().ok_or(USAGE)?;
+                // A direction takes an unsigned magnitude. A lone number is signed.
+                let steps = parts
+                    .next()
+                    .map(str::parse::<u8>)
+                    .transpose()
+                    .map_err(|_| USAGE)?;
+                match (direction, steps.map(i32::from)) {
+                    ("up", Some(n)) => Action::Scroll(-n),
+                    ("down", Some(n)) => Action::Scroll(n),
+                    ("left", Some(n)) => Action::HorizontalScroll(-n),
+                    ("right", Some(n)) => Action::HorizontalScroll(n),
+                    (n, None) => Action::Scroll(n.parse().map_err(|_| USAGE)?),
+                    _ => return Err(USAGE.into()),
+                }
+            }
+            // Resolve symbols on the compositor's active layout, never a guessed US keycode.
+            Some("key") => match parts.next().ok_or(USAGE)? {
+                "space" => Action::Text(" ".into()),
+                s if matches!(s.as_bytes(), [b'a'..=b'z']) => Action::Text(s.into()),
+                n => Action::Key(n.parse().map_err(|_| USAGE)?),
             },
             Some("drag") => {
                 let mut delta = || parts.next().and_then(|n| n.parse().ok()).ok_or(USAGE);
@@ -40,8 +55,12 @@ fn parse(command: &str) -> Result<(String, Vec<u8>), String> {
     };
     let summary = match &action {
         Action::Click => "Left click".into(),
-        Action::Scroll(n) => format!("Scroll {n} vertical steps (positive is down)"),
+        Action::Scroll(n) if *n < 0 => format!("Scroll up {} steps", n.unsigned_abs()),
+        Action::Scroll(n) => format!("Scroll down {n} steps"),
+        Action::HorizontalScroll(n) if *n < 0 => format!("Scroll left {} steps", n.unsigned_abs()),
+        Action::HorizontalScroll(n) => format!("Scroll right {n} steps"),
         Action::Key(code) => format!("Press and release evdev key {code}"),
+        Action::Text(text) if text == " " => "Press and release space".into(),
         Action::Text(text) => format!("Type '{text}'"),
         Action::Drag(x, y) => format!("Left drag by ({x}, {y}) pixels"),
     };
@@ -332,6 +351,15 @@ mod tests {
             if sent {
                 receive::<33>(&server, &|| Ok(())).unwrap();
             }
+            // A parallel test can fork and briefly retain the client until exec.
+            // Wait for EOF or any unexpected packet without consuming it.
+            let mut poll = libc::pollfd {
+                fd: server.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: poll points to one writable entry for a live descriptor.
+            assert_eq!(unsafe { libc::poll(&mut poll, 1, 10_000) }, 1);
             let mut byte = 0u8;
             // SAFETY: The buffer holds one byte. Only EOF is expected.
             let n = unsafe { libc::recv(server.as_raw_fd(), (&raw mut byte).cast(), 1, 0) };

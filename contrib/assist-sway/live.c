@@ -208,6 +208,7 @@ static bool valid_action(const struct assist_review *r, struct wlr_seat_client *
 	case ASSIST_CLICK:
 		return !r->steps && !r->key;
 	case ASSIST_SCROLL:
+	case ASSIST_HORIZONTAL_SCROLL:
 		return !r->key && r->steps && r->steps >= -10 && r->steps <= 10;
 	case ASSIST_KEY:
 	case ASSIST_TEXT:
@@ -279,8 +280,10 @@ static bool deliver(struct sway_seat *seat, struct wlr_surface *surface) {
 	uint32_t time = (uint32_t)now_ms();
 	// No event loop turn, binding execution, cursor movement or focus changes.
 	// Always pair the press, even when the Wayland serial wraps to zero.
-	if (pending.action == ASSIST_SCROLL) {
-		wlr_seat_pointer_send_axis(wlr, time, WL_POINTER_AXIS_VERTICAL_SCROLL,
+	if (pending.action == ASSIST_SCROLL || pending.action == ASSIST_HORIZONTAL_SCROLL) {
+		enum wl_pointer_axis axis = pending.action == ASSIST_SCROLL ?
+			WL_POINTER_AXIS_VERTICAL_SCROLL : WL_POINTER_AXIS_HORIZONTAL_SCROLL;
+		wlr_seat_pointer_send_axis(wlr, time, axis,
 			15.0 * pending.steps, WLR_POINTER_AXIS_DISCRETE_STEP * pending.steps,
 			WL_POINTER_AXIS_SOURCE_WHEEL, WL_POINTER_AXIS_RELATIVE_DIRECTION_IDENTICAL);
 		wlr_seat_pointer_send_frame(wlr);

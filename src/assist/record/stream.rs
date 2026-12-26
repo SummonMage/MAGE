@@ -10,9 +10,17 @@ enum Encoder {
     Webm(Vec<(Duration, av1::Sample)>),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Audio {
+    Microphone,
+    System { sink_serial: u64 },
+}
+
 pub(crate) struct Recording {
     duration: Duration,
     extension: &'static str,
+    pub(crate) audio: Option<Audio>,
+    pub(crate) window: bool,
     started: Option<(Instant, (u32, u32))>,
     last: Duration,
     encoder: Option<Encoder>,
@@ -20,7 +28,9 @@ pub(crate) struct Recording {
 
 impl Recording {
     pub(crate) fn parse(text: &str) -> Result<Self, String> {
-        let usage = "Use portal record [gif|webm] SECONDS (1–15).";
+        let usage = "Use portal record [window] [gif|webm] SECONDS (1–15) or portal record [window] webm (mic|system SINK_SERIAL) SECONDS (1–10).";
+        let window = text.strip_prefix("window ");
+        let text = window.unwrap_or(text);
         let (extension, seconds) = match text.split_once(' ') {
             Some(("webm", seconds)) => ("webm", seconds),
             Some(("gif", seconds)) => ("gif", seconds),
@@ -30,14 +40,33 @@ impl Recording {
         if extension == "webm" && !cfg!(feature = "assist-webm") {
             return Err("WebM recording requires assist-webm.".into());
         }
+        let (audio, seconds) = match seconds.split_once(' ') {
+            Some(("mic", seconds)) => (Some(Audio::Microphone), seconds),
+            Some(("system", args)) => {
+                let (serial, seconds) = args.split_once(' ').ok_or(usage)?;
+                let sink_serial = serial
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|n| *n > 0 && n.to_string() == serial)
+                    .ok_or(usage)?;
+                (Some(Audio::System { sink_serial }), seconds)
+            }
+            Some(_) => return Err(usage.into()),
+            None => (None, seconds),
+        };
+        if audio.is_some() && (extension != "webm" || !cfg!(feature = "assist-audio")) {
+            return Err("Audio recording requires WebM and assist-audio.".into());
+        }
         let seconds = seconds
             .parse::<u64>()
             .ok()
-            .filter(|n| (1..=15).contains(n))
+            .filter(|n| (1..=15).contains(n) && (audio.is_none() || *n <= 10))
             .ok_or(usage)?;
         Ok(Self {
             duration: Duration::from_secs(seconds),
             extension,
+            audio,
+            window: window.is_some(),
             started: None,
             last: Duration::ZERO,
             encoder: None,
@@ -48,9 +77,30 @@ impl Recording {
         self.duration
     }
 
+    pub(crate) fn target(&self) -> &'static str {
+        if self.window {
+            "Wayland window"
+        } else {
+            "Wayland monitor"
+        }
+    }
+
     pub(crate) fn review(&self) -> String {
+        let target = self.target();
+        if let Some(audio) = self.audio {
+            let source = match audio {
+                Audio::Microphone => "Microphone access".into(),
+                Audio::System { sink_serial } => {
+                    format!("System audio from PipeWire output serial {sink_serial}")
+                }
+            };
+            return format!(
+                "Record the entire {target} you select for {}s and save a private WebM in assist/recordings? {source} requires separate approval. Stop discards the recording.",
+                self.duration.as_secs()
+            );
+        }
         format!(
-            "Record the entire Wayland monitor you select for {}s and save a private silent {} in assist/recordings? Stop discards the recording.",
+            "Record the entire {target} you select for {}s and save a private silent {} in assist/recordings? Stop discards the recording.",
             self.duration.as_secs(),
             self.extension.to_uppercase()
         )
@@ -61,7 +111,7 @@ impl Recording {
         let now = Instant::now();
         let (start, size) = *self.started.get_or_insert((now, image.dimensions()));
         if image.dimensions() != size {
-            return Err("Display changed during recording.".into());
+            return Err(format!("{} changed size during recording.", self.target()));
         }
         let timestamp = now.duration_since(start).min(self.duration);
         if self.encoder.is_none() {
@@ -99,8 +149,26 @@ impl Recording {
         closed: Result<(), String>,
         progress: &dyn Fn(String) -> bool,
     ) -> Result<String, String> {
+        self.finish_with_audio(root, closed, progress, &[])
+    }
+
+    /// Supply mono 24 kHz PCM starting at the first video frame, or an empty
+    /// slice to omit the audio track. This never opens an audio device.
+    pub(crate) fn finish_with_audio(
+        self,
+        root: &Path,
+        closed: Result<(), String>,
+        progress: &dyn Fn(String) -> bool,
+        pcm: &[i16],
+    ) -> Result<String, String> {
         closed?;
         check_cancelled()?;
+        if self.audio.is_some() && pcm.is_empty() {
+            return Err("No audio. Recording discarded.".into());
+        }
+        if !pcm.is_empty() && (self.audio.is_none() || self.extension != "webm") {
+            return Err("Audio requires explicit WebM audio selection.".into());
+        }
         if !progress(format!(
             "Capture ended. Saving {}. Stop to discard.",
             self.extension.to_uppercase()
@@ -119,7 +187,13 @@ impl Recording {
                     writer: Vec::new(),
                     remaining: MAX_BYTES,
                 };
-                let mut encoder = mux::start_track(&mut writer, frames[0].1.size, self.duration)?;
+                let mut audio = mux::Audio::new(pcm, self.duration)?;
+                let mut encoder = mux::start_track(
+                    &mut writer,
+                    frames[0].1.size,
+                    self.duration,
+                    audio.is_some(),
+                )?;
                 let total = frames.len();
                 let mut update = Instant::now();
                 for (index, (timestamp, frame)) in frames.into_iter().enumerate() {
@@ -132,7 +206,13 @@ impl Recording {
                         }
                         update = Instant::now();
                     }
+                    if let Some(audio) = &mut audio {
+                        audio.write_before(&mut writer, timestamp)?;
+                    }
                     mux::write_frame(&mut writer, &mut encoder, &frame, timestamp)?;
+                }
+                if let Some(audio) = &mut audio {
+                    audio.write_before(&mut writer, Duration::MAX)?;
                 }
                 writer.writer
             }
@@ -170,6 +250,66 @@ mod tests {
                 panic!("Expected WebM frames.");
             };
             assert_eq!(frames[0].1.size, expected);
+        }
+    }
+
+    #[cfg(feature = "assist-webm")]
+    #[test]
+    fn webm_opus_round_trip() {
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let mut stream = Recording::parse("webm 1").unwrap();
+        stream.audio = Some(Audio::Microphone);
+        stream.push(RgbaImage::new(64, 64)).unwrap();
+        stream.started.as_mut().unwrap().0 -= PERIOD;
+        stream.push(RgbaImage::new(64, 64)).unwrap();
+        // End one sample short of a full packet to exercise both lookahead
+        // and the final BlockGroup's discard padding.
+        let pcm: Vec<i16> = (0..23_999)
+            .map(|n| {
+                let phase = std::f32::consts::TAU * 440.0 * n as f32 / 24_000.0;
+                (phase.sin() * 12_000.0) as i16
+            })
+            .collect();
+        let path = stream
+            .finish_with_audio(&root, Ok(()), &|_| true, &pcm)
+            .unwrap();
+        let bytes = fs::read(&path).unwrap();
+        assert!(bytes.windows(6).any(|w| w == b"A_OPUS"));
+        assert!(bytes.windows(8).any(|w| w == b"OpusHead"));
+        if std::env::var_os("MAGE_TEST_FFMPEG").is_some() {
+            let decoded = crate::procs::command("ffmpeg")
+                .args(["-nostdin", "-v", "error", "-xerror", "-i", &path])
+                .args(["-map", "0:v:0", "-f", "null", "/dev/null"])
+                .args(["-map", "0:a:0", "-f", "s16le", "-"])
+                .output()
+                .unwrap();
+            assert!(
+                decoded.status.success(),
+                "{}",
+                String::from_utf8_lossy(&decoded.stderr)
+            );
+            // Opus decodes at 48 kHz, twice the input rate.
+            assert_eq!(decoded.stdout.len(), pcm.len() * 2 * 2);
+            let samples = decoded.stdout.as_chunks::<2>().0;
+            assert!(samples.iter().any(|&s| i16::from_le_bytes(s) > 5_000));
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(feature = "assist-webm")]
+    #[test]
+    fn invalid_audio_is_not_saved() {
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        for format in ["gif", "webm"] {
+            let mut stream = Recording::parse(&format!("{format} 1")).unwrap();
+            stream.push(RgbaImage::new(64, 64)).unwrap();
+            let count = if format == "gif" { 1 } else { 24_001 };
+            assert!(
+                stream
+                    .finish_with_audio(&root, Ok(()), &|_| true, &vec![0; count])
+                    .is_err()
+            );
+            assert!(!root.exists());
         }
     }
 
@@ -223,6 +363,7 @@ mod tests {
                         assert!(decoder.read_next_frame().unwrap().is_some());
                     } else {
                         assert!(bytes.starts_with(&[0x1a, 0x45, 0xdf, 0xa3]));
+                        assert!(!bytes.windows(6).any(|w| w == b"A_OPUS"));
                     }
                     fs::remove_dir_all(&root).unwrap();
                 }
@@ -238,6 +379,19 @@ mod tests {
         assert_eq!(
             Recording::parse("webm 1").is_ok(),
             cfg!(feature = "assist-webm")
+        );
+        for text in [
+            "gif mic 1",
+            "mic 1",
+            "webm mic 0",
+            "webm mic 11",
+            "webm mic",
+        ] {
+            assert!(Recording::parse(text).is_err());
+        }
+        assert_eq!(
+            Recording::parse("webm mic 10").is_ok(),
+            cfg!(all(feature = "assist-webm", feature = "assist-audio"))
         );
         let mut stream = Recording::parse("15").unwrap();
         stream.push(RgbaImage::new(16, 16)).unwrap();

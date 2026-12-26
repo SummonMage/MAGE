@@ -285,6 +285,21 @@ impl Speech {
     }
 }
 
+/// Replay a synthetic capture through the same gate as the microphone.
+#[cfg(all(test, feature = "assist"))]
+pub(crate) fn test_speech_clip(samples: &[f32], frame: usize) -> Vec<f32> {
+    let mut speech = Speech::default();
+    for chunk in samples.chunks_exact(frame) {
+        speech.push(rms(chunk));
+    }
+    let mut clip = speech
+        .clip(samples, frame)
+        .expect("No speech detected")
+        .to_vec();
+    boost_quiet(&mut clip);
+    clip
+}
+
 /// Boost low-gain recordings for transcription without clipping or making
 /// already clear recordings quieter. Never amplify a silence-only recording.
 fn boost_quiet(samples: &mut [f32]) {

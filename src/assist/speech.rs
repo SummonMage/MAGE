@@ -4,22 +4,30 @@
 #[cfg(feature = "assist-audio")]
 pub(super) static SESSION: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-// ALSA can choose a multi-second default period. Request a 40 ms period
-// instead so Stop, device monitoring and barge-in work between callbacks.
+// With the 48 kHz ALSA Pulse plugin this requests 10 ms periods, so both
+// startup writes fit even when PulseAudio allows only 40 ms of buffering.
 #[cfg(feature = "assist-audio")]
-pub(super) fn stream_config(supported: &cpal::SupportedStreamConfig) -> cpal::StreamConfig {
-    #[cfg(not(target_os = "linux"))]
-    return supported.config();
-    #[cfg(target_os = "linux")]
-    {
-        let mut config = supported.config();
-        let frames = (config.sample_rate / 25).max(1);
+pub(super) fn output_config(supported: &cpal::SupportedStreamConfig) -> cpal::StreamConfig {
+    stream_config(supported, 15)
+}
+
+// Keep capture at 40 ms for Stop, device monitoring and barge-in.
+#[cfg(feature = "assist-audio")]
+fn input_config(supported: &cpal::SupportedStreamConfig) -> cpal::StreamConfig {
+    stream_config(supported, 40)
+}
+
+#[cfg(feature = "assist-audio")]
+fn stream_config(supported: &cpal::SupportedStreamConfig, period_ms: u32) -> cpal::StreamConfig {
+    let mut config = supported.config();
+    if cfg!(target_os = "linux") {
+        let frames = (config.sample_rate.saturating_mul(period_ms) / 1000).max(1);
         config.buffer_size = cpal::BufferSize::Fixed(match supported.buffer_size() {
             cpal::SupportedBufferSize::Range { min, max } if min <= max => frames.clamp(*min, *max),
             _ => frames,
         });
-        config
     }
+    config
 }
 
 // Some backends stop calling us without reporting an error on unplug. Track
@@ -28,6 +36,8 @@ pub(super) fn stream_config(supported: &cpal::SupportedStreamConfig) -> cpal::St
 pub(super) struct DeviceHealth {
     start: std::time::Instant,
     last_ms: std::sync::atomic::AtomicUsize,
+    #[cfg(all(feature = "assist-audio", target_os = "linux"))]
+    output_started: std::sync::atomic::AtomicBool,
     failed: std::sync::atomic::AtomicBool,
     interrupted: std::sync::atomic::AtomicBool,
 }
@@ -39,6 +49,8 @@ impl Default for DeviceHealth {
             start: std::time::Instant::now(),
             // Stream setup time does not count toward callback starvation.
             last_ms: usize::MAX.into(),
+            #[cfg(all(feature = "assist-audio", target_os = "linux"))]
+            output_started: false.into(),
             failed: false.into(),
             interrupted: false.into(),
         }
@@ -79,6 +91,33 @@ impl DeviceHealth {
     pub(super) fn fail(&self) {
         self.failed
             .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    #[cfg(feature = "assist-audio")]
+    pub(super) fn output_progress(&self) {
+        #[cfg(target_os = "linux")]
+        self.output_started
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.progress();
+    }
+
+    #[cfg(feature = "assist-audio")]
+    pub(super) fn output_stream_error(&self, error: cpal::Error, recovered: &mut bool) {
+        // The ALSA Pulse plugin can return EIO until its first timing update.
+        // CPAL retries the query itself. Do not extend the stall deadline or
+        // tolerate a failed query once the first buffer has been rendered.
+        #[cfg(target_os = "linux")]
+        if error.kind() == cpal::ErrorKind::BackendError
+            && !self
+                .output_started
+                .load(std::sync::atomic::Ordering::Acquire)
+            && error.message()
+                == Some("ALSA function 'snd_pcm_avail_delay' failed with error 'I/O error (5)'")
+        {
+            self.check_stall();
+            return;
+        }
+        self.output_error(error.kind(), recovered);
     }
 
     // CPAL recovers a Linux playback underrun by preparing the device again.
@@ -256,11 +295,41 @@ pub fn listen(_seconds: u8, _restart: Restart<'_>) -> Result<String, String> {
     Err("Microphone capture requires a build with assist-audio.".into())
 }
 
+#[cfg(all(
+    feature = "assist-audio",
+    any(feature = "local-voice", feature = "assist-ocr")
+))]
+pub(super) fn transcribe_local(seconds: u8, restart: Restart<'_>) -> Result<String, String> {
+    let _session = SESSION.try_lock().map_err(|_| "Voice capture is busy.")?;
+    check_idle()?;
+    #[cfg(feature = "local-voice")]
+    {
+        // An explicitly configured offline model takes precedence over a download.
+        #[cfg(feature = "assist-ocr")]
+        if std::env::var_os("MAGE_ASSIST_WAV2VEC_MODEL").is_some() {
+            return super::embedded::local(seconds, restart);
+        }
+        use crate::local_voice::moonshine;
+        let size = moonshine::Size::Base;
+        crate::runtime::block_on(moonshine::prepare(size, &|m| tracing::info!("{m}")))
+            .map_err(|e| format!("Cannot prepare Moonshine: {e}"))?;
+        check_idle()?;
+        let samples = local_clip(seconds, Some(restart))?;
+        let text = moonshine::transcribe(size, crate::voice::assist_clip(&samples))
+            .map_err(|e| format!("Cannot transcribe speech: {e}"))?;
+        check_idle()?;
+        draft(&text)
+    }
+    #[cfg(not(feature = "local-voice"))]
+    super::embedded::local(seconds, restart)
+}
+
 #[cfg(feature = "assist-audio")]
 pub(super) fn local_clip(seconds: u8, restart: Option<Restart<'_>>) -> Result<Vec<f32>, String> {
     let duration = duration(seconds)?;
     check_idle()?;
-    let (clip, rate) = capture(duration, || false, restart, None, |_, _, _| Ok(()))?;
+    let expected = restart.map(|review| review.input);
+    let (clip, rate) = capture(duration, || false, restart, expected, |_, _, _| Ok(()))?;
     let samples = resample(&clip.read(), rate);
     check_idle()?;
     if !audible(&samples) {
@@ -272,6 +341,7 @@ pub(super) fn local_clip(seconds: u8, restart: Option<Restart<'_>>) -> Result<Ve
 #[cfg_attr(not(feature = "assist-audio"), allow(dead_code))]
 #[derive(Clone, Copy)]
 pub(super) struct Restart<'a> {
+    pub input: &'a cpal::DeviceId,
     pub(super) confirm: &'a dyn Fn() -> bool,
     pub(super) ready: &'a dyn Fn(String) -> bool,
 }
@@ -466,6 +536,37 @@ pub(super) const INTERRUPTED: &str = "Microphone interrupted. Start a new record
 pub(super) static INTERRUPT_STREAM: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+pub(super) fn devices() -> Result<String, String> {
+    use cpal::traits::{DeviceTrait, HostTrait};
+    use std::fmt::Write;
+
+    let host = cpal::default_host();
+    let mut text = String::from("Global [desktop.audio] choices (omit to follow the default):");
+    for (key, devices) in [
+        ("input_device", host.input_devices()),
+        ("output_device", host.output_devices()),
+    ] {
+        let devices = devices.map_err(|_| "Cannot list audio devices.")?;
+        for device in devices {
+            let Ok(id) = device.id() else { continue };
+            let id = id.to_string();
+            if id.chars().any(char::is_control) {
+                continue;
+            }
+            let name = device
+                .description()
+                .map(|d| d.name().to_string())
+                .unwrap_or_default();
+            let _ = write!(text, "\n{key} = {} # {name:?}", toml::Value::String(id));
+        }
+    }
+    Ok(text)
+}
+
+pub(super) fn input_id() -> Result<cpal::DeviceId, String> {
+    Ok(super::speak::settings::input()?.id)
+}
+
 #[cfg(feature = "assist-audio")]
 fn capture(
     duration: std::time::Duration,
@@ -474,7 +575,7 @@ fn capture(
     expected: Option<&cpal::DeviceId>,
     mut consume: impl FnMut(&Clip, u32, &DeviceHealth) -> Result<(), String>,
 ) -> Result<(std::sync::Arc<Clip>, u32), String> {
-    use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+    use cpal::traits::{DeviceTrait, StreamTrait};
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
@@ -486,15 +587,13 @@ fn capture(
     };
     check()?;
     let host = cpal::default_host();
-    let device = host
-        .default_input_device()
-        .ok_or("No default microphone is available.")?;
-    let id = device.id().map_err(|_| "Cannot identify the microphone.")?;
-    if expected.is_some_and(|expected| expected != &id) {
+    let route = super::speak::settings::input()?;
+    let device = route.device(&host)?;
+    if expected.is_some_and(|expected| expected != &route.id) {
         return Err("Microphone changed. Review it again.".into());
     }
     let supported = device.default_input_config().map_err(|e| e.to_string())?;
-    let config = stream_config(&supported);
+    let config = input_config(&supported);
     let rate = config.sample_rate;
     let channels = usize::from(config.channels);
     if !(8_000..=192_000).contains(&rate) || !(1..=8).contains(&channels) {
@@ -505,8 +604,8 @@ fn capture(
     // Do not assume backend teardown joins an in-flight input callback.
     let writing = Arc::new(std::sync::Mutex::new(()));
     let check_device = |health: &DeviceHealth| {
-        let current = host.default_input_device().and_then(|d| d.id().ok());
-        health.check_default("Microphone", &id, current)
+        let current = route.current_id(&host, &device);
+        health.check_default("Microphone", &route.id, current)
     };
     macro_rules! input {
         ($t:ty, $health:ident) => {{
@@ -689,6 +788,7 @@ mod tests {
         assert_eq!(std::env::var("MAGE_TEST_RETAKE").as_deref(), Ok("1"));
         let phase = Cell::new(0);
         let restart = Restart {
+            input: &input_id().unwrap(),
             confirm: &|| {
                 assert_eq!(phase.replace(2), 1);
                 true
@@ -734,6 +834,7 @@ mod tests {
             retired.stream_error(cpal::ErrorKind::StreamInvalidated);
             let reviewed = Cell::new(false);
             let review = Restart {
+                input: &cpal::DeviceId::new(cpal::default_host().id(), "test"),
                 confirm: &|| {
                     assert!(clip.read().is_empty());
                     assert!(!reviewed.replace(true));
@@ -773,6 +874,7 @@ mod tests {
             clip.append([0.5].into_iter());
             active.health.stream_error(cpal::ErrorKind::DeviceBusy);
             let review = Restart {
+                input: &cpal::DeviceId::new(cpal::default_host().id(), "test"),
                 confirm: &|| approve,
                 ready: &|_| unreachable!(),
             };
@@ -935,23 +1037,55 @@ mod tests {
     #[test]
     fn audio_period_respects_hardware_limits() {
         use cpal::{BufferSize, SampleFormat, SupportedBufferSize, SupportedStreamConfig};
-        for (bounds, expected) in [
-            (SupportedBufferSize::Unknown, 1920),
-            (SupportedBufferSize::Range { min: 64, max: 512 }, 512),
+        for (bounds, input, output) in [
+            (SupportedBufferSize::Unknown, 1920, 720),
+            (SupportedBufferSize::Range { min: 64, max: 512 }, 512, 512),
             (
                 SupportedBufferSize::Range {
                     min: 2048,
                     max: 4096,
                 },
                 2048,
+                2048,
             ),
         ] {
-            let output = SupportedStreamConfig::new(2, 48_000, bounds, SampleFormat::F32);
+            let device = SupportedStreamConfig::new(2, 48_000, bounds, SampleFormat::F32);
+            assert_eq!(input_config(&device).buffer_size, BufferSize::Fixed(input));
             assert_eq!(
-                stream_config(&output).buffer_size,
-                BufferSize::Fixed(expected)
+                output_config(&device).buffer_size,
+                BufferSize::Fixed(output)
             );
         }
+    }
+
+    #[cfg(all(feature = "assist-audio", target_os = "linux"))]
+    #[test]
+    fn pulse_timing_can_be_unavailable_only_before_the_first_buffer() {
+        let timing_error = || {
+            cpal::Error::with_message(
+                cpal::ErrorKind::BackendError,
+                "ALSA function 'snd_pcm_avail_delay' failed with error 'I/O error (5)'",
+            )
+        };
+        let health = DeviceHealth::default();
+        health.progress();
+        let mut recovered = false;
+        health.output_stream_error(timing_error(), &mut recovered);
+        assert!(!health.failed() && !recovered);
+        health.output_progress();
+        health.output_stream_error(timing_error(), &mut recovered);
+        assert!(health.failed());
+
+        let stalled = DeviceHealth {
+            start: std::time::Instant::now() - std::time::Duration::from_secs(3),
+            last_ms: 0.into(),
+            ..DeviceHealth::default()
+        };
+        stalled.output_stream_error(timing_error(), &mut false);
+        assert!(stalled.failed());
+        let other = DeviceHealth::default();
+        other.output_stream_error(cpal::Error::new(cpal::ErrorKind::BackendError), &mut false);
+        assert!(other.failed());
     }
 
     #[cfg(all(feature = "assist-audio", target_os = "linux"))]

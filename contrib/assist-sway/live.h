@@ -15,6 +15,7 @@ enum assist_action {
 	ASSIST_KEY,
 	ASSIST_TEXT = 3,
 	ASSIST_DRAG = 4,
+	ASSIST_HORIZONTAL_SCROLL = 5,
 };
 
 // Private to the compositor and its trusted portal backend. Never deserialize
@@ -26,7 +27,7 @@ struct assist_review {
 	struct wlr_surface *surface;
 	double x, y, sx, sy;
 	enum assist_action action;
-	// Only the selected payload may be nonzero. Positive steps scroll down.
+	// Only the selected payload may be nonzero. Positive steps scroll down or right.
 	int32_t steps;
 	uint32_t key; // Linux evdev code, not an XKB keycode or character.
 	char text[33]; // One to 32 lowercase ASCII letters, digits or spaces, zero padded.

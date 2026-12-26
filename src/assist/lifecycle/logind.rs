@@ -1,4 +1,4 @@
-//! Optional Linux seat guard. Never wait for D-Bus from a cancellation check.
+//! Linux seat guard. Never wait for D-Bus from a cancellation check.
 use std::{
     sync::mpsc::{self, Receiver, RecvTimeoutError},
     time::{Duration, Instant},
@@ -27,6 +27,9 @@ impl Watch {
                 &(0u32,),
             )?;
             let path: OwnedObjectPath = reply.body().deserialize()?;
+            let expected = std::env::var("XDG_SESSION_ID").ok();
+            let session_type = std::env::var("XDG_SESSION_TYPE").ok();
+            let display = std::env::var("DISPLAY").ok();
             let owner = reply
                 .header()
                 .sender()
@@ -44,7 +47,24 @@ impl Watch {
                 let props: std::collections::HashMap<String, zbus::zvariant::OwnedValue> =
                     reply.body().deserialize()?;
                 let value = |name: &str| props.get(name).and_then(|v| bool::try_from(v).ok());
-                if value("Active") != Some(true) || value("LockedHint") != Some(false) {
+                let text = |name: &str| props.get(name).and_then(|v| <&str>::try_from(v).ok());
+                // Use the environment only to corroborate the caller's seat.
+                // Never use it to select a different session.
+                if value("Active") != Some(true)
+                    || value("LockedHint") != Some(false)
+                    || expected.as_deref().is_some_and(|id| text("Id") != Some(id))
+                    || text("State") != Some("active")
+                    || session_type
+                        .as_deref()
+                        .is_some_and(|kind| text("Type") != Some(kind))
+                    || (text("Type") == Some("x11")
+                        && text("Display").is_some_and(|owner| {
+                            !owner.is_empty()
+                                && !display.as_deref().is_some_and(|current| {
+                                    current == owner || current.strip_suffix(".0") == Some(owner)
+                                })
+                        }))
+                {
                     break;
                 }
                 if !report() {

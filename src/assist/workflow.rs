@@ -15,6 +15,8 @@ use std::sync::LazyLock;
 pub enum Step {
     Act(Action),
     Click(String),
+    Point(String),
+    Drag { source: String, destination: String },
     Expect(String),
     WaitFor(String),
     SwitchWindow(String),
@@ -238,10 +240,30 @@ impl Store {
             })
             .collect::<Result<Vec<_>, _>>()?;
         let definition = Definition::new(steps)?;
-        let summary = std::iter::once(key.as_str())
-            .chain(definition.inputs.keys().map(String::as_str))
-            .collect::<Vec<_>>()
-            .join(" · ");
+        // OpenSky lists the inputs in first-use order, not lexical order.
+        let mut summary = vec![key.as_str()];
+        for step in &definition.steps {
+            let targets: &[&String] = match step {
+                Step::Act(Action::Type { text })
+                | Step::Click(text)
+                | Step::Point(text)
+                | Step::Expect(text)
+                | Step::WaitFor(text) => &[text],
+                Step::Drag {
+                    source,
+                    destination,
+                } => &[source, destination],
+                _ => continue,
+            };
+            for &text in targets {
+                if let Some(input) = field(text)
+                    && !summary[1..].contains(&input)
+                {
+                    summary.push(input);
+                }
+            }
+        }
+        let summary = summary.join(" · ");
         self.workflows.insert(key, definition);
         Ok(summary)
     }
@@ -353,13 +375,57 @@ fn check_count(count: usize) -> Result<(), String> {
     Ok(())
 }
 
+// Only named drags have a separator. Leave four-coordinate commands to the
+// action parser. Split the template once, never the substituted arguments.
+fn named_drag(line: &str) -> Result<Option<Step>, String> {
+    static TO: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\s+to\s+").unwrap());
+    let (source, destination) = if let Some(rest) = line.strip_prefix("drag ") {
+        let mut parts = TO.split(rest);
+        let source = parts.next().unwrap_or_default();
+        let Some(destination) = parts.next() else {
+            return Ok(None);
+        };
+        if parts.next().is_some() {
+            return Err("Specify one drag source and one destination.".into());
+        }
+        (source, destination)
+    } else if let Some(rest) = line
+        .strip_prefix("拖动")
+        .or_else(|| line.strip_prefix("拖動"))
+    {
+        rest.split_once('到')
+            .filter(|(_, destination)| !destination.contains('到'))
+            .ok_or("Specify one drag source and one destination.")?
+    } else {
+        return Ok(None);
+    };
+    let (source, destination) = (source.trim(), destination.trim());
+    if source.is_empty() || destination.is_empty() || source == destination {
+        return Err("Specify two distinct control labels.".into());
+    }
+    Ok(Some(Step::Drag {
+        source: source.to_owned(),
+        destination: destination.to_owned(),
+    }))
+}
+
 fn compile(line: &str) -> Result<Step, String> {
     static TARGET: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"(?i)^(click|expect|wait\s+for)\s+(.+)$").unwrap());
     if line.encode_utf16().count() > 5000 || line.contains(['\n', '\r', '\0']) {
         return Err("Invalid workflow command.".into());
     }
-    let line = commands::request_text(line);
+    let dispatched = commands::dispatch_text(commands::request_text(line));
+    let line = dispatched.as_ref();
+    if let Some(label) = line
+        .strip_prefix("point ")
+        .or_else(|| line.strip_prefix("指向"))
+    {
+        return Ok(Step::Point(label.trim().to_owned()));
+    }
+    if let Some(drag) = named_drag(line)? {
+        return Ok(drag);
+    }
     const SWITCH: &str = "switch window ";
     if line
         .get(..SWITCH.len())
@@ -369,6 +435,16 @@ fn compile(line: &str) -> Result<Step, String> {
     }
     if line.eq_ignore_ascii_case("wait") {
         return Ok(Step::Act(Action::Wait { ms: 400 }));
+    }
+    for prefix in ["点击", "點擊", "预期", "預期", "等待目标", "等待目標"] {
+        if let Some(target) = line.strip_prefix(prefix) {
+            let target = target.trim().to_owned();
+            return Ok(match prefix {
+                "点击" | "點擊" => Step::Click(target),
+                "预期" | "預期" => Step::Expect(target),
+                _ => Step::WaitFor(target),
+            });
+        }
     }
     if let Some(parts) = TARGET.captures(line) {
         let target = parts[2].trim().to_owned();
@@ -419,6 +495,13 @@ fn validate(steps: &[Step]) -> Result<BTreeMap<String, Role>, String> {
             Step::Act(Action::Type { text }) => {
                 declare(field(text).ok_or_else(invalid)?, Role::Text);
             }
+            // Saved steps bypass the command parser. Labels are single-line
+            // literals, never templates.
+            Step::Act(Action::Label { text, .. })
+                if text.contains(['{', '}', '\n', '\r', '\0']) =>
+            {
+                return Err(invalid());
+            }
             Step::Act(action) => {
                 ValidatedBatch::new(vec![action.clone()]).map_err(|_| invalid())?;
             }
@@ -427,7 +510,19 @@ fn validate(steps: &[Step]) -> Result<BTreeMap<String, Role>, String> {
                     return Err(invalid());
                 }
             }
-            Step::Click(text) | Step::Expect(text) | Step::WaitFor(text) => {
+            Step::Drag {
+                source,
+                destination,
+            } => {
+                for target in [source, destination] {
+                    if let Some(key) = field(target) {
+                        declare(key, Role::Target);
+                    } else if target.contains(['{', '}']) || !valid_target(target) {
+                        return Err(invalid());
+                    }
+                }
+            }
+            Step::Click(text) | Step::Point(text) | Step::Expect(text) | Step::WaitFor(text) => {
                 if let Some(key) = field(text) {
                     declare(key, Role::Target);
                 } else if text.contains(['{', '}']) || !valid_target(text) {
@@ -483,7 +578,20 @@ fn bind(definition: Definition, argument: &str) -> Result<Vec<Step>, String> {
                 *action = checked.actions()[0].clone();
             }
             Step::SwitchWindow(_) => {}
-            Step::Click(text) | Step::Expect(text) | Step::WaitFor(text) => {
+            Step::Drag {
+                source,
+                destination,
+            } => {
+                for target in [source, destination] {
+                    if let Some(key) = field(target) {
+                        *target = inputs[key].clone();
+                    }
+                    if !valid_target(target) {
+                        return Err(invalid());
+                    }
+                }
+            }
+            Step::Click(text) | Step::Point(text) | Step::Expect(text) | Step::WaitFor(text) => {
                 if let Some(key) = field(text) {
                     *text = inputs[key].clone();
                 }
@@ -498,11 +606,13 @@ fn bind(definition: Definition, argument: &str) -> Result<Vec<Step>, String> {
 
 static REQUEST: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-    r"(?ix)^\s*(?:(?:hey,?\s+)?(?:mage|open\s*sky),?\s+)?(?:please,?\s+)?(?:(?:can|could)\s+you\s+)?(?:please,?\s+)?(save|delete|list|inspect|edit|run|import|dry[- ]run|preview)\s+(workflows?)\b"
-).unwrap()
+        r"(?i)^(save|delete|list|inspect|edit|run|import|dry[- ]run|preview)\s+(workflows?)\b",
+    )
+    .unwrap()
 });
 
 fn request(text: &str) -> Option<(String, bool, &str)> {
+    let text = commands::without_prefix(text);
     let parts = REQUEST.captures(text)?;
     let rest = &text[parts.get(0)?.end()..];
     Some((
@@ -510,6 +620,15 @@ fn request(text: &str) -> Option<(String, bool, &str)> {
         parts[2].ends_with(['s', 'S']),
         rest,
     ))
+}
+
+pub(super) fn read_only_request(text: &str) -> bool {
+    request(text).is_some_and(|(verb, plural, _)| {
+        matches!(
+            (verb.as_str(), plural),
+            ("list", _) | ("inspect" | "dry-run" | "dry run" | "preview", false)
+        )
+    })
 }
 
 fn arguments(rest: &str) -> Result<(String, &str), String> {
@@ -530,6 +649,19 @@ fn replay(root: &Path, rest: &str) -> Result<Vec<Step>, String> {
 }
 
 pub fn resolve(root: &Path, text: &str) -> Result<Option<Vec<Step>>, String> {
+    if let Some(Step::Drag {
+        source,
+        destination,
+    }) = named_drag(text)?
+    {
+        if !valid_target(&source) || !valid_target(&destination) {
+            return Err("Specify two distinct, non-sensitive control labels.".into());
+        }
+        return Ok(Some(vec![Step::Drag {
+            source,
+            destination,
+        }]));
+    }
     match request(text) {
         Some((verb, plural, rest)) if verb == "run" => {
             if plural {
@@ -556,6 +688,8 @@ pub(super) fn redacted_summary(title: &str, steps: &[Step]) -> String {
                 json["action"].as_str().unwrap_or("local action").to_owned()
             }
             Step::Click(_) => "click [redacted]".into(),
+            Step::Point(_) => "point [redacted]".into(),
+            Step::Drag { .. } => "drag [redacted] to [redacted]".into(),
             Step::Expect(_) => "expect [redacted]".into(),
             Step::WaitFor(_) => "wait for [redacted]".into(),
             Step::SwitchWindow(_) => "switch window [redacted]".into(),
@@ -587,11 +721,9 @@ pub fn command(root: &Path, text: &str) -> Result<Option<String>, String> {
             }));
         }
         ("list", true) => {
-            let suffix = rest
-                .trim()
-                .trim_end_matches(['.', '!', '?'])
-                .to_ascii_lowercase();
-            if !matches!(suffix.as_str(), "" | "please" | ", please") {
+            static SUFFIX: LazyLock<Regex> =
+                LazyLock::new(|| Regex::new(r"(?i)^(?:,?\s+please)?\s*[.!?。]*\s*$").unwrap());
+            if !SUFFIX.is_match(rest) {
                 return Err("Expected 'list workflows'.".into());
             }
             let names = Store::load(root)?.workflows.into_keys().collect::<Vec<_>>();
@@ -665,6 +797,31 @@ mod tests {
     }
 
     #[test]
+    fn polite_lists_and_malformed_workflows_stay_local() {
+        let root = directory();
+        for suffix in ["", " please", ",  PLEASE", ",\tplease。"] {
+            let line = format!("list workflows{suffix}");
+            assert!(read_only_request(&line));
+            assert_eq!(
+                command(&root, &line).unwrap().unwrap(),
+                "No saved workflows"
+            );
+        }
+        for line in [
+            "list workflow",
+            "list workflows,please",
+            "list workflows private",
+            r#"save workflows private ["wait"]"#,
+            "delete workflows private",
+            "run workflows private",
+        ] {
+            assert!(!command(&root, line).unwrap_err().contains("private"));
+        }
+        assert!(resolve(&root, "run workflows private").is_err());
+        assert!(!root.exists());
+    }
+
+    #[test]
     fn literal_spacing_survives_command_and_workflow_normalization() {
         assert!(
             matches!(compile("  TYPE  one  ").unwrap(), Step::Act(Action::Type { text }) if text == " one  ")
@@ -725,6 +882,9 @@ mod tests {
             .unwrap();
         assert!(output.contains("5. expect [redacted]"));
         assert!(!output.contains("Private") && !output.contains("{{box}}"));
+        let spaced = format!("dry run {suffix}");
+        assert_eq!(command(&root, &spaced).unwrap().unwrap(), output);
+        assert_eq!(resolve(&root, &spaced).unwrap(), None);
         assert_eq!(
             resolve(&root, &format!("run {suffix}")).unwrap().unwrap(),
             vec![
@@ -820,11 +980,12 @@ mod tests {
     #[test]
     fn named_inputs_after_with_are_exact_redacted_and_bound_once() {
         let root = directory();
-        command(
+        let saved = command(
             &root,
             r#"save workflow draft ["click {{box}}","type {{body}}"]"#,
         )
         .unwrap();
+        assert_eq!(saved.as_deref(), Some("Saved draft · box · body"));
         let suffix = r#"workflow draft with {"body":"{{box}}","box":"Secret"}"#;
         assert_eq!(
             resolve(&root, &format!("run {suffix}")).unwrap().unwrap(),
@@ -936,6 +1097,8 @@ mod tests {
             r#"{"version":2,"workflows":{"x":{"inputs":{"a":"target","a":"target"},"steps":[{"click":"{{a}}"}]}}}"#,
             r#"{"version":1,"workflows":{"x":[{"click":"A"}],"x":[{"click":"B"}]}}"#,
             r#"{"version":1,"workflows":{"x":[{"act":{"action":"type","text":"literal"}}]}}"#,
+            r#"{"version":1,"workflows":{"x":[{"act":{"action":"label","text":"{{body}}","x":1,"y":2}}]}}"#,
+            r#"{"version":2,"workflows":{"x":{"inputs":{},"steps":[{"act":{"action":"label","text":"a\nb","x":1,"y":2}}]}}}"#,
         ] {
             fs::write(&path, bytes).unwrap();
             assert!(command(&root, r#"save workflow good ["wait"]"#).is_err());

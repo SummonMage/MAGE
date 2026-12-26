@@ -95,16 +95,21 @@ pub fn observe(text: &str) -> Result<String, String> {
         return super::vision::classify(&image);
     }
     #[cfg(feature = "assist-ocr")]
-    if let Some(name) = text.strip_prefix("read ") {
-        let labels = super::ocr::labels(&image, (0, 0))?;
-        let mut found = labels.iter().filter(|l| l.text.eq_ignore_ascii_case(name));
-        let position = found
-            .next()
-            .and_then(|l| l.rect.center())
-            .ok_or("No matching text.")?;
-        if found.next().is_some() {
-            return Err("Ambiguous text.".into());
+    if text == "caption" || text.starts_with("caption ") {
+        return super::vision::caption(&image, &text["caption".len()..]);
+    }
+    #[cfg(feature = "assist-ocr")]
+    if let Some(name) = text
+        .strip_prefix("read ")
+        .or_else(|| text.strip_prefix("point "))
+    {
+        if super::targeting::sensitive(name) {
+            return Err("Cannot mark a secure field.".into());
         }
+        let labels = super::ocr::labels(&image, (0, 0))?;
+        let position = super::ocr::exact(&labels, name)?
+            .center()
+            .ok_or("No matching text.")?;
         let mut preview = image;
         super::marks::number(&mut preview, position.x, position.y, 1);
         super::publish(&preview)?;

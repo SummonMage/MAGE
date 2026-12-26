@@ -3,7 +3,7 @@
 //! becomes text with OpenAI's transcription (builds with `cloud`, the OpenAI key) or
 //! whisper.cpp's `whisper-cli` on this machine; answers are spoken by Kokoro (built in,
 //! on this machine; see `kokoro`), OpenAI's speech, Piper, espeak-ng or macOS's `say`.
-//! The wake word only ever listens locally (with whisper.cpp), so nothing is sent
+//! The wake word only ever listens locally (Moonshine or whisper.cpp), so nothing is sent
 //! anywhere until it's heard.
 //!
 //! ```toml
@@ -389,6 +389,236 @@ fn distance(a: &str, b: &str) -> usize {
         }
     }
     row[b.len()]
+}
+
+/// Only a greeting at the start of an utterance addresses Desktop Assist.
+/// Keep the original spelling and punctuation of the draft after the greeting.
+#[cfg(all(feature = "assist", feature = "local-voice"))]
+fn assist_command<'a>(heard: &'a str, wake: &str) -> Option<&'a str> {
+    let separator = |c: char| !c.is_alphanumeric();
+    let mut rest = heard;
+    let mut matched = false;
+    for word in wake.split(separator).filter(|s| !s.is_empty()) {
+        rest = rest.trim_start_matches(separator);
+        let end = rest.find(separator).unwrap_or(rest.len());
+        let actual = rest[..end].to_lowercase();
+        let alias = wake.eq_ignore_ascii_case("hey mage")
+            && word.eq_ignore_ascii_case("mage")
+            && matches!(actual.as_str(), "maje" | "mej" | "maj" | "midge" | "madge");
+        if actual != word.to_lowercase() && !alias {
+            return None;
+        }
+        rest = &rest[end..];
+        matched = true;
+    }
+    matched.then(|| rest.trim_start_matches([' ', '\t', '\n', ',', '.', '!', '?', ':', ';', '—']))
+}
+
+#[cfg(all(feature = "assist", feature = "local-voice"))]
+pub(crate) fn listen_for_assist(
+    wake: &str,
+    stop: &AtomicBool,
+    activated: impl FnOnce(),
+) -> anyhow::Result<Option<String>> {
+    use crate::local_voice::{audio, moonshine};
+    let size = moonshine::Size::Base;
+    crate::runtime::block_on(moonshine::prepare(size, &|m| tracing::info!("{m}")))?;
+    let hear = |until, limit| -> anyhow::Result<Option<String>> {
+        let Some(samples) = audio::record(
+            moonshine::SAMPLE_RATE,
+            until,
+            Duration::from_secs(limit),
+            stop,
+        )?
+        else {
+            return Ok(None);
+        };
+        if stop.load(Ordering::Relaxed) || samples.len() < 3200 {
+            return Ok(None);
+        }
+        let decode = |clip: &[f32]| moonshine::transcribe(size, clip);
+        let heard = match until {
+            audio::Until::Wake { .. } => transcribe_wake(&samples, decode)?,
+            _ => decode(assist_clip(&samples))?,
+        };
+        Ok(Some(heard))
+    };
+    while !stop.load(Ordering::Relaxed) {
+        let until = audio::Until::Wake {
+            wait: Duration::from_secs(30),
+        };
+        let Some(heard) = hear(until, 45)? else {
+            continue;
+        };
+        let Some(command) = assist_command(&heard, wake) else {
+            continue;
+        };
+        if !command.is_empty() {
+            return Ok(Some(command.to_owned()));
+        }
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+        activated();
+        let until = audio::Until::Pause {
+            wait: Duration::from_secs(8),
+        };
+        return hear(until, 28);
+    }
+    Ok(None)
+}
+
+/// Moonshine can return an empty transcript for a short greeting near a
+/// frame boundary. Retry only that case with different silence padding.
+/// Never reinterpret unrelated speech or open the microphone a second time.
+#[cfg(all(feature = "assist", feature = "local-voice"))]
+fn transcribe_wake(
+    samples: &[f32],
+    mut decode: impl FnMut(&[f32]) -> anyhow::Result<String>,
+) -> anyhow::Result<String> {
+    let clip = wake_clip(samples, 5, 180);
+    let heard = decode(clip)?;
+    if heard.is_empty() {
+        let context = wake_clip(samples, 10, 100);
+        if !std::ptr::eq(context, clip) {
+            return decode(context);
+        }
+    }
+    Ok(heard)
+}
+
+/// Silence before a short greeting can turn "Hey" into "A" in Moonshine.
+/// Anchor the pre-roll to the sound, not the capture frame boundary. Otherwise
+/// identical greetings shift by up to 10 ms depending on when recording began.
+#[cfg(all(feature = "assist", feature = "local-voice"))]
+fn wake_clip(samples: &[f32], before_ms: usize, after_ms: usize) -> &[f32] {
+    let rate = crate::local_voice::moonshine::SAMPLE_RATE as usize;
+    let start = assist_onset(samples).saturating_sub(before_ms * rate / 1000);
+    // The speech gate retains ten 20 ms frames, including the last voiced
+    // frame. Keep at most 180 ms after the last sound regardless of phase.
+    let end = samples
+        .iter()
+        .rposition(|s| s.abs() > 0.005)
+        .map_or(samples.len(), |last| {
+            (last + 1 + after_ms * rate / 1000).min(samples.len())
+        });
+    &samples[start..end]
+}
+
+#[cfg(all(feature = "assist", feature = "local-voice"))]
+fn assist_onset(samples: &[f32]) -> usize {
+    let rate = crate::local_voice::moonshine::SAMPLE_RATE as usize;
+    samples
+        .iter()
+        .take(rate / 2)
+        .position(|s| s.abs() > 0.005)
+        .unwrap_or_default()
+}
+
+/// Keep 100 ms of context for dictation, which may start with a quiet consonant.
+#[cfg(all(feature = "assist", feature = "local-voice"))]
+pub(crate) fn assist_clip(samples: &[f32]) -> &[f32] {
+    let rate = crate::local_voice::moonshine::SAMPLE_RATE as usize;
+    &samples[assist_onset(samples).saturating_sub(rate / 10)..]
+}
+
+#[cfg(all(test, feature = "assist", feature = "local-voice"))]
+#[test]
+#[ignore = "requires the private assist-wake.sh WAV fixtures and installed Moonshine Base"]
+fn assist_wake_frame_offsets() -> anyhow::Result<()> {
+    use crate::local_voice::{audio, moonshine};
+    let root = PathBuf::from(std::env::var("MAGE_WAKE_FIXTURES")?);
+    let size = moonshine::Size::Base;
+    anyhow::ensure!(moonshine::ready(size), "Install Moonshine Base first.");
+    crate::runtime::block_on(moonshine::prepare(size, &|_| {}))?;
+    let rate = moonshine::SAMPLE_RATE;
+    let frame = rate as usize / 50;
+    let mut misses = Vec::new();
+    for (phrase, expected) in [
+        ("Hey Mage, help", Some("help")),
+        ("Hey Mage", Some("")),
+        ("Please show the desktop", None),
+    ] {
+        let bytes = std::fs::read(root.join(format!("{phrase}.wav")))?;
+        let (samples, from) = audio::read_wav(&bytes)?;
+        let samples = audio::resample(&samples, from, rate);
+        // Vary the position of the playback within a 20 ms capture frame.
+        for offset in (0..frame).step_by(16) {
+            let mut capture = vec![0.; 15 * frame + offset];
+            capture.extend_from_slice(&samples);
+            let clip = audio::test_speech_clip(&capture, frame);
+            let heard = transcribe_wake(&clip, |s| moonshine::transcribe(size, s))?;
+            let draft = assist_command(&heard, "hey mage")
+                .map(|s| s.trim_end_matches(['.', '!']).to_lowercase());
+            if draft.as_deref() != expected {
+                misses.push((phrase, offset, heard));
+            }
+        }
+    }
+    assert!(misses.is_empty(), "{misses:?}");
+    Ok(())
+}
+
+#[cfg(all(test, feature = "assist", feature = "local-voice"))]
+#[test]
+fn assist_keeps_the_start_of_a_short_greeting() {
+    fn wake_clip(samples: &[f32]) -> &[f32] {
+        crate::voice::wake_clip(samples, 5, 180)
+    }
+    let mut samples = vec![0.; 16000];
+    assert_eq!(wake_clip(&samples), samples);
+    samples[6519] = 0.1;
+    assert_eq!(wake_clip(&samples), &samples[6439..9400]);
+    let mut shifted = vec![0.; 73];
+    shifted.extend_from_slice(&samples);
+    assert_eq!(wake_clip(&shifted), wake_clip(&samples));
+    samples[6400] = 0.1;
+    assert_eq!(assist_clip(&samples), &samples[4800..]);
+    samples[47] = 0.02;
+    assert_eq!(wake_clip(&samples), &samples[..9400]);
+    assert_eq!(assist_clip(&samples), samples);
+}
+
+#[cfg(all(test, feature = "assist", feature = "local-voice"))]
+#[test]
+fn assist_retries_only_an_empty_wake_transcript_once() -> anyhow::Result<()> {
+    let mut samples = vec![0.; 16000];
+    samples[6519] = 0.1;
+    let mut clips = Vec::new();
+    let heard = transcribe_wake(&samples, |clip| {
+        clips.push(clip.to_vec());
+        Ok(String::new())
+    })?;
+    assert!(heard.is_empty());
+    assert_eq!(clips, [&samples[6439..9400], &samples[6359..8120]]);
+    let mut calls = 0;
+    let heard = transcribe_wake(&samples, |_| {
+        calls += 1;
+        Ok("Unrelated speech".into())
+    })?;
+    assert_eq!(heard, "Unrelated speech");
+    assert_eq!(calls, 1);
+    Ok(())
+}
+
+#[cfg(all(test, feature = "assist", feature = "local-voice"))]
+#[test]
+fn assist_only_drafts_words_after_a_leading_greeting() {
+    for (heard, expected) in [
+        ("Hey, MAGE!", Some("")),
+        ("hey mage, Type Hello!", Some("Type Hello!")),
+        ("Hey Midge. Observe.", Some("Observe.")),
+        ("They said hey mage", None),
+        ("Hey mate", None),
+        ("A mage help", None),
+        ("Hey magician", None),
+        ("Mage", None),
+    ] {
+        assert_eq!(assist_command(heard, "hey mage"), expected);
+    }
+    assert_eq!(assist_command("Hey Sky, help", "hey sky"), Some("help"));
+    assert_eq!(assist_command("hey mage", "hey sky"), None);
+    assert_eq!(assist_command("anything", " ... "), None);
 }
 
 /// Listens in short clips until the wake word is heard (or `stop` is set). Only ever

@@ -3,7 +3,11 @@
 use super::speak;
 use crate::local_voice;
 
-pub(super) fn say(text: &str) -> Result<(), String> {
+pub(super) fn say(text: &str, output: &speak::Output) -> Result<(), String> {
+    speak::play_pcm(synthesize(text)?, output)
+}
+
+fn synthesize(text: &str) -> Result<Vec<i16>, String> {
     speak::validate(text)?;
     speak::check_idle()?;
     let samples = local_voice::render_offline(
@@ -12,8 +16,7 @@ pub(super) fn say(text: &str) -> Result<(), String> {
         speak::check_idle,
     )
     .map_err(|e| e.to_string())?;
-    // Playback checks Stop again before opening the device and in the callback.
-    speak::play_pcm(pcm(samples)?)
+    pcm(samples)
 }
 
 fn pcm(samples: Vec<f32>) -> Result<Vec<i16>, String> {
@@ -50,7 +53,7 @@ mod tests {
         let clip = std::thread::scope(|scope| {
             let recording = scope.spawn(|| super::super::speech::local_clip(5, None));
             std::thread::sleep(std::time::Duration::from_millis(500));
-            speak::play_pcm(audio).unwrap();
+            speak::play_pcm(audio, &speak::output().unwrap()).unwrap();
             recording.join().unwrap().unwrap()
         });
         let rms = (clip.iter().map(|s| s * s).sum::<f32>() / clip.len() as f32).sqrt();
@@ -64,7 +67,7 @@ mod tests {
     #[test]
     fn invalid_text_never_needs_a_model_or_device() {
         for text in [" ", "a\nb", &"x".repeat(513)] {
-            assert_eq!(say(text), speak::validate(text));
+            assert_eq!(synthesize(text).map(drop), speak::validate(text));
         }
     }
 

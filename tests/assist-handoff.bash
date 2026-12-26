@@ -49,7 +49,8 @@ wait_for 'mock|message|project'
 main=$wid
 open_overlay() {
     focus "$main"
-    xd key --delay 90 ctrl+x j
+    # The focused prompt reserves Ctrl+X for Cut. Use the workspace chord.
+    xd key --delay 90 ctrl+shift+x j
     for _ in {1..50}; do
         wid=$(xd search --onlyvisible --name '^MAGE Desktop Assist$' || :)
         [[ $wid =~ ^[0-9]+$ ]] && break
@@ -61,9 +62,15 @@ open_overlay() {
 }
 open_overlay
 wait_for 'Comando de escritorio|Detener .Esc'
+start_handoff() {
+    xd key Return
+    # Wait for the Spanish countdown instead of timing from the keypress.
+    # The worker binds the focused MAGE window just after the status changes.
+    wait_for 'Cambia a la|aplicaci.n de destino|vuelve para revisar'
+    sleep .35
+}
 xd type --delay 30 'target type exposed'
-xd key Return
-sleep .35
+start_handoff
 xd windowsize "$target" 640 480
 focus "$target"
 sleep 3.5
@@ -74,8 +81,7 @@ echo 'PASS: partially visible Assist refused before review'
 xd windowsize "$target" 1344 880
 request() {
     xd type --delay 30 "target run workflow reviewed with $1"
-    xd key Return
-    sleep .35
+    start_handoff
     focus "$target"
     # Do not steal focus back while software-rendered capture is still running.
     sleep 6
@@ -124,7 +130,7 @@ open_overlay
 wait_for 'Comando de escritorio|Detener .Esc'
 request switching
 focus "$main"
-xd key --delay 90 ctrl+x t
+xd key --delay 90 ctrl+shift+x t
 sleep .5
 if xd search --onlyvisible --name '^MAGE Desktop Assist$'; then exit 1; fi
 xd key ctrl+shift+y

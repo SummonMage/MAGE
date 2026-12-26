@@ -5,6 +5,7 @@ use std::io::{self, ErrorKind};
 pub enum Action {
     Click,
     Scroll(i32),
+    HorizontalScroll(i32),
     Key(u32),
     Text(String),
     Drag(i32, i32),
@@ -14,8 +15,13 @@ pub fn encode(session: u64, frame: u64, proposal: u64, action: Action) -> io::Re
     let mut packet = vec![0; 69];
     let (kind, value) = match action {
         Action::Click => (0, 0),
-        Action::Scroll(steps) => (1, steps as u32),
-        Action::Key(code) => (2, code),
+        Action::Scroll(steps @ (-10..=-1 | 1..=10)) => (1, steps as u32),
+        Action::Key(code @ (2..=11 | 16..=25 | 30..=38 | 44..=50 | 57)) => (2, code),
+        // A separate opcode makes older compositors refuse instead of scrolling vertically.
+        Action::HorizontalScroll(steps @ (-10..=-1 | 1..=10)) => (5, steps as u32),
+        Action::Scroll(_) | Action::HorizontalScroll(_) | Action::Key(_) => {
+            return Err(ErrorKind::InvalidInput.into());
+        }
         Action::Text(text) => {
             if text.is_empty()
                 || text.len() > 32
@@ -36,8 +42,9 @@ pub fn encode(session: u64, frame: u64, proposal: u64, action: Action) -> io::Re
             (4, dx as u32)
         }
     };
-    packet.truncate(if kind >= 3 { 69 } else { 33 });
-    packet[..4].copy_from_slice(if kind >= 3 { b"MAG2" } else { b"MAG1" });
+    let extended = matches!(kind, 3 | 4);
+    packet.truncate(if extended { 69 } else { 33 });
+    packet[..4].copy_from_slice(if extended { b"MAG2" } else { b"MAG1" });
     packet[4..12].copy_from_slice(&session.to_be_bytes());
     packet[12..20].copy_from_slice(&frame.to_be_bytes());
     packet[20..28].copy_from_slice(&proposal.to_be_bytes());

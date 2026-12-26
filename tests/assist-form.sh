@@ -2,10 +2,11 @@
 # Run native GTK input and CLI review checks in disposable X11 and D-Bus sessions.
 set -euo pipefail
 if [[ ${1:-} != --isolated ]]; then
-    reference=
+    reference= vision=
     if [[ -n ${2:-} ]]; then reference=$(realpath "$2"); fi
+    if [[ -n ${3:-} ]]; then vision=$(realpath "$3"); fi
     exec unshare -Urnm env -i PATH="$PATH" LD_LIBRARY_PATH="${LD_LIBRARY_PATH:-}" \
-        OPENSKY_REFERENCE="$reference" \
+        OPENSKY_REFERENCE="$reference" VISION="$vision" \
         FONTCONFIG_FILE="${FONTCONFIG_FILE:-/etc/fonts/fonts.conf}" \
         bash "$0" --isolated "$(realpath "${1:-target/debug/mage}")"
 fi
@@ -22,7 +23,8 @@ printf '[desktop]\nenabled = true\nbackend = "assist"\n' >"$MAGE_CONFIG_DIR/conf
 registry=(/nix/store/*-at-spi2-core-*/libexec/at-spi2-registryd)
 gtk=(/nix/store/*-gtk+3-*/lib/libgtk-3.so.0)
 xd=(/nix/store/*-xdotool-*/bin/xdotool)
-export REGISTRY=${registry[0]} GTK=${gtk[0]} XD=${xd[0]}
+xext=(/nix/store/*-lib[Xx]ext-*/lib/libXext.so.6)
+export REGISTRY=${registry[0]} GTK=${gtk[0]} XD=${xd[0]} XEXT=${xext[0]}
 export HANDOFF
 HANDOFF="$(dirname "$(realpath "$0")")/assist-handoff.bash"
 test -x "$REGISTRY" && test -r "$GTK" && test -x "$XD" || exit 1
@@ -62,7 +64,9 @@ g.gtk_window_new.restype = g.gtk_entry_new.restype = g.gtk_box_new.restype = c.c
 window = c.c_void_p(g.gtk_window_new(0))
 g.gtk_window_set_title(window, b'IsolatedForm')
 g.gtk_window_set_default_size(window, 1344, 880)
-box = c.c_void_p(g.gtk_box_new(1, 0))
+# Leave a badge-sized gap between the full-width controls. Without it both
+# choices can be forced into the same corner on a cropped display.
+box = c.c_void_p(g.gtk_box_new(1, 40))
 g.gtk_container_add(window, box)
 first, second = [c.c_void_p(g.gtk_entry_new()) for _ in range(2)]
 g.gtk_widget_get_accessible.restype = c.c_void_p
@@ -79,16 +83,64 @@ destination = c.c_void_p(g.gtk_window_new(0))
 g.gtk_window_set_title(destination, b'ReviewDestination')
 g.gtk_window_move(destination, 850, 400)
 other = c.c_void_p(g.gtk_entry_new())
+g.atk_object_set_name(c.c_void_p(g.gtk_widget_get_accessible(other)), b'First field')
 g.gtk_container_add(destination, other)
 g.gtk_widget_show_all(destination)
 g.gtk_widget_grab_focus(other)
 g.gtk_entry_get_text.restype = c.c_char_p
 
+# Change only accessibility metadata for the duplicate and stale-map cases.
+# Synchronize on the GTK thread without sending X11 input.
+request = Path('fixture')
+extra = None
+@c.CFUNCTYPE(c.c_int, c.c_void_p)
+def update(_):
+    global extra
+    if request.exists():
+        mode = request.read_text()
+        name = {'duplicate': b'First field', 'renamed': b'Changed field',
+                'sensitive': '短信验证码'.encode()}.get(mode, b'Second field')
+        g.atk_object_set_name(c.c_void_p(g.gtk_widget_get_accessible(second)), name)
+        if extra:
+            g.gtk_widget_destroy(extra)
+            extra = None
+        if mode == 'ocr':
+            # The displayed word is deliberately absent from the accessible name.
+            g.gtk_label_new.restype = c.c_void_p
+            extra = c.c_void_p(g.gtk_label_new(None))
+            g.gtk_label_set_markup(extra, b'<span size="xx-large">Continue</span>')
+            g.atk_object_set_name(c.c_void_p(g.gtk_widget_get_accessible(extra)), b'Caption')
+            g.gtk_container_add(box, extra)
+            g.gtk_widget_show(extra)
+        elif mode == 'large':
+            # Put the overflow after the entries. A partial map could still
+            # contain the requested target. Hidden children need no screen space.
+            extra = c.c_void_p(g.gtk_box_new(1, 0))
+            g.gtk_label_new.restype = c.c_void_p
+            for _ in range(513):
+                g.gtk_container_add(extra, c.c_void_p(g.gtk_label_new(b'x')))
+            g.gtk_container_add(box, extra)
+        request.unlink()
+    return 1
+g.g_timeout_add(25, update, None)
+
+# Observe both GTK windows, including clicks that do not activate a widget.
+@c.CFUNCTYPE(None, c.c_void_p, c.c_void_p)
+def record(event, _):
+    kind = c.c_int.from_address(event).value
+    if 4 <= kind <= 9:  # GDK_BUTTON_PRESS through GDK_KEY_RELEASE
+        with open('input', 'ab') as log:
+            log.write(bytes([kind]))
+    g.gtk_main_do_event(c.c_void_p(event))
+g.gdk_event_handler_set(record, None, None)
+
 @c.CFUNCTYPE(None, c.c_void_p, c.c_void_p)
 def changed(widget, data):
     entry = c.c_void_p(widget)
     path = {first.value:'first', second.value:'second', other.value:'other'}[entry.value]
-    Path(path).write_bytes(g.gtk_entry_get_text(entry))
+    pending = Path(path + '.tmp')
+    pending.write_bytes(g.gtk_entry_get_text(entry))
+    pending.replace(path)
 
 for field in (first, second, other):
     g.g_signal_connect_data(field, b'changed', changed, None, None, 0)
@@ -117,11 +169,50 @@ fi
 python3 "${HANDOFF%/*}/assist-provider.py"
 python3 - <<'PY'
 import base64, http.server, json, os, pty, re, select, subprocess, threading, time
+import ctypes as c
 from pathlib import Path
 
 binary = os.environ['BIN']
 
-def run(text, reviews, failure=None, before_switch=None):
+def xd(*args):
+    return subprocess.check_output([os.environ['XD'], *args]).strip()
+
+def fixture(mode):
+    Path('pending').write_text(mode)
+    Path('pending').rename('fixture')
+    deadline = time.monotonic() + 3
+    while Path('fixture').exists():
+        assert time.monotonic() < deadline, mode
+        time.sleep(.01)
+
+def check_number_shapes(window):
+    class Rectangle(c.Structure):
+        _fields_ = [('x', c.c_short), ('y', c.c_short),
+                    ('width', c.c_ushort), ('height', c.c_ushort)]
+
+    x = c.CDLL(os.environ['XEXT'])
+    x.XOpenDisplay.restype = c.c_void_p
+    x.XShapeGetRectangles.restype = c.POINTER(Rectangle)
+    display = c.c_void_p(x.XOpenDisplay(None))
+    assert display
+    try:
+        count, order = c.c_int(-1), c.c_int()
+        for kind in (2, 0):  # ShapeInput, ShapeBounding
+            rects = x.XShapeGetRectangles(display, c.c_ulong(window), kind,
+                                          c.byref(count), c.byref(order))
+            try:
+                if kind == 2:
+                    assert count.value == 0, count.value
+                else:
+                    area = sum(r.width * r.height for r in rects[:count.value])
+                    width, height = map(int, xd('getdisplaygeometry').split())
+                    assert 0 < area < width * height, area
+            finally:
+                x.XFree(rects)
+    finally:
+        x.XCloseDisplay(display)
+
+def run(text, reviews, failure=None, before_switch=None, during_review=None):
     pid, fd = pty.fork()
     if pid == 0:
         os.execv(binary, [binary, 'assist', '--slow', '--control', text])
@@ -148,6 +239,8 @@ def run(text, reviews, failure=None, before_switch=None):
                 if before_switch and approved == 1:
                     assert b'XID' in output and b'PID' in output, output
                     before_switch()
+                if during_review:
+                    fixture(during_review)
                 approved += 1
                 os.write(fd, tokens[-1] + b'\n')
     finally:
@@ -159,11 +252,128 @@ def run(text, reviews, failure=None, before_switch=None):
         assert status == 0, output
     assert approved == reviews, output
 
-run('save workflow crossing ["switch window ReviewDestination","type {{body}}","switch window IsolatedForm"]', 0)
-def xd(*args):
-    return subprocess.check_output([os.environ['XD'], *args]).strip()
+# Keep the discovery and the pick in one owner. Decline the click at review
+# so later form checks still start with the same focused field.
+pid, fd = pty.fork()
+if pid == 0:
+    os.execv(binary, [binary, 'assist', '--control', '--lines'])
+
+def exchange(command, expected):
+    os.write(fd, command.encode() + b'\n')
+    output = b''
+    deadline = time.monotonic() + 12
+    while expected not in output:
+        assert select.select([fd], [], [], max(0, deadline-time.monotonic()))[0], output
+        chunk = os.read(fd, 4096)
+        assert chunk, output
+        output += chunk
+    return output
+
+try:
+    source = xd('search', '--name', '^IsolatedForm$')
+    pointer = xd('getmouselocation', '--shell')
+    events = Path('input')
+    events.touch()
+    baseline = events.read_bytes()
+    overlay = ['search', '--onlyvisible', '--name', '^MAGE Assist numbers$']
+    assert xd('getwindowfocus') == source
+    exchange('show numbers', b'Second field')
+    check_number_shapes(int(xd(*overlay)))
+    assert xd('getwindowfocus') == source
+    exchange('hide numbers', b'Numbers hidden.')
+    hidden = subprocess.run([os.environ['XD'], *overlay], stdout=subprocess.PIPE)
+    assert hidden.returncode == 1 and not hidden.stdout, hidden
+    assert xd('getwindowfocus') == source
+    print('PASS: visible number badges with empty input shape, hide and unchanged focus', flush=True)
+    fields = exchange('Please show the numbers.', b'Second field')
+    assert b'1: ' in fields and b'First field' in fields, fields
+    exchange('hide the numbers', b'Numbers hidden.')
+    exchange('click number one', b'Request show numbers first.')
+    exchange('显示编号', b'Second field')
+    exchange('click First field', b'Invalid selection.')
+    exchange('點擊編號一', b'Request show numbers first.')
+    exchange('show numbers', b'Second field')
+    exchange('dry run press enter', b'Dry run only:')
+    exchange('click 1', b'Request show numbers first.')
+    exchange('show numbers', b'Second field')
+    fixture('renamed')
+    exchange('click 1', b'The desktop target changed.')
+    exchange('click 1', b'Request show numbers first.')
+    fixture('normal')
+    exchange('顯示編號', b'Second field')
+    exchange('Click number one, please.', b'to approve within 30 seconds')
+    exchange('', b'mage assist:')
+    exchange('click 1', b'Request show numbers first.')
+    os.write(fd, b'\x04')
+    assert os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]) == 1
+finally:
+    os.close(fd)
+print('PASS: localized number selection, hide, invalidation and single-use review')
+
 dest = xd('search', '--name', '^ReviewDestination$')
-source = xd('search', '--name', '^IsolatedForm$')
+click = 'target click First field'
+limit = b'The accessibility tree exceeds the safe traversal limit.'
+run('point to the First field.', 0)
+run('highlight Second field', 0)
+fixture('sensitive')
+run('point at 短信验证码', 0, b'Cannot mark a secure field.')
+run('target click 短信验证码', 0, b'No matching visible target.')
+fixture('normal')
+run('save workflow check-duplicate ["wait for First field","press tab"]', 0)
+fixture('duplicate')
+run(click, 0, b'More than one target matches.')
+run('highlight First field', 0, b'More than one target matches.')
+run('target run workflow check-duplicate', 1, b'More than one target matches.')
+fixture('normal')
+if os.environ['VISION']:
+    config = Path(os.environ['MAGE_CONFIG_DIR']) / 'config.toml'
+    original = config.read_bytes()
+    assets = Path(os.environ['VISION'])
+    with config.open('a') as f:
+        print(f'''
+[desktop.ocr]
+detection_model={json.dumps(str(assets/'text-detection.rten'))}
+detection_sha256="7a26239d5d0d607019e2d52f60c80a9321879f8029628e8138741b1e7562912d"
+recognition_model={json.dumps(str(assets/'text-recognition.rten'))}
+recognition_sha256="89f1c10de9410261c0d936ad16a4b70e67fd591f13ee3ad16c50d7186d32395c"
+''', file=f)
+    fixture('ocr')
+    def mark(command, source):
+        result = subprocess.run([binary, 'assist', '--json', command], capture_output=True, timeout=20)
+        events = [json.loads(line) for line in result.stdout.splitlines()]
+        assert result.returncode == 0 and [e['source'] for e in events if e['type']=='mark'] == [source], events
+    mark('point to Caption', 'accessibility')
+    mark('highlight Continue', 'ocr')
+    run('target click Continue', 0, b'No matching visible target.')
+    fixture('normal')
+    config.write_bytes(original)
+    print('PASS: accessibility before OCR, read-only fallback, no OCR click', flush=True)
+# The first field remains unchanged. The entire reviewed map must still match,
+# and a truncated replacement must fail just like a truncated initial scan.
+run(click, 1, b'The desktop target changed.', during_review='renamed')
+fixture('normal')
+run(click, 1, limit, during_review='large')
+run(click, 0, limit)
+run('point to First field', 0, limit)
+fixture('normal')
+# Keep the original client focused but cover its first entry with the
+# identically named entry in another window of the same GTK process.
+xd('windowmove', '--sync', dest, '600', '0')
+xd('windowraise', dest)
+assert xd('getwindowfocus') == source
+run(click, 1, b'point is not over the reviewed client')
+xd('windowmove', '--sync', dest, '850', '400')
+fixture('normal')
+assert xd('getmouselocation', '--shell') == pointer
+assert events.read_bytes() == baseline
+# Prove the same click and event recorder work when unobstructed.
+run(click, 1)
+fixture('normal')
+assert 4 in events.read_bytes()[len(baseline):]  # GDK_BUTTON_PRESS
+print('PASS: stale number, duplicate names, stale and oversized maps and covered click refused without input; '
+      'uncovered click delivered', flush=True)
+
+run('save workflow crossing ["switch window ReviewDestination","type {{body}}","switch window IsolatedForm"]', 0)
 assert xd('getwindowfocus') == source
 def hide_destination():
     xd('windowunmap', dest)
@@ -175,7 +385,21 @@ def move_destination():
     xd('windowmove', '--sync', dest, '750', '320')
 run(crossing, 2, b'changed', move_destination)
 assert xd('getwindowfocus') == source and not Path('other').exists()
+# X11 can return focus before GTK has processed the queued key events.
+def expect_text(name, expected):
+    path = Path(name)
+    deadline = time.monotonic() + 2
+    while True:
+        actual = path.read_text() if path.exists() else None
+        if actual == expected:
+            return
+        assert time.monotonic() < deadline, (name, expected, actual)
+        time.sleep(.02)
+
 run(crossing, 4)
+assert xd('getwindowfocus') == source
+expect_text('other', 'transferred')
+assert 8 in events.read_bytes()[len(baseline):]  # The recorder saw a real GDK_KEY_PRESS.
 assert xd('getwindowfocus') == source and Path('other').read_text() == 'transferred'
 assert not Path('first').exists() and not Path('second').exists()
 print('PASS: changed window refused, exact destination reviewed, typed and returned', flush=True)
@@ -199,10 +423,11 @@ if os.environ.get('OPENSKY_REFERENCE'):
     print('PASS: upstream workflow file imported, duplicate refused and replayed without persisting inputs')
 else:
     run('target run workflow form with hello', 3)
-assert not Path('first').exists() and Path('second').read_bytes() == b'hello'
+expect_text('second', 'hello')
+assert not Path('first').exists()
 print('PASS: workflow traversed to the second field')
 run('target paste -日本', 1)
-assert Path('second').read_text() == 'hello-日本'
+expect_text('second', 'hello-日本')
 print('PASS: reviewed Unicode paste')
 
 requests = []
@@ -242,7 +467,8 @@ for offset in range(0, len(raw), 1344 * 3):
 def pixel(x, y):
     offset = (y * 1344 + x) * 3
     return raw[offset:offset + 3]
-assert pixel(900, 12) == pixel(900, 46) == bytes(3)
+assert pixel(900, 12) == pixel(900, 86) == bytes(3)
+assert any(pixel(900, 46))  # The gap between the entries is not a text field.
 assert any(pixel(900, 180))
 os.environ['MAGE_ASSIST_MASKS'] = json.dumps(dict(masks, size=[1280, 880]))
 run('ask Test mismatch', 0, b'geometry')
@@ -269,7 +495,7 @@ print('PASS: decoded uploaded PNG, fixed and accessible field masks, stale geome
 # Stdin is data, never an approval source. A detached session has no controlling TTY.
 for args, data, code in [([], b'help', 0), (['-'], b'', 2), (['--control', 'type secret'], b'yes\n', 2),
                          (['--control'], b'help\nstop\n', 2),
-                         (['--lines'], b'x' * 65537 + b'\npause\n', 1), (['type secret'], b'', 1)]:
+                         (['--lines'], b'x' * 65537 + b'\npause\n', 2), (['type secret'], b'', 1)]:
     result = subprocess.run([binary, 'assist', '--json', *args], input=data, capture_output=True,
                             start_new_session=True, timeout=5)
     assert result.returncode == code and b'secret' not in result.stdout, result
