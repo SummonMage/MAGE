@@ -63,7 +63,7 @@ strip = true
 #   cargo build --no-default-features --features cloud  no Chinese services
 #   cargo build --no-default-features                   air-gapped: local servers only
 [features]
-default = ["cloud", "china", "intl", "yolo", "languages", "web-ui", "kanban", "local-voice", "visualizer", "desktop-extras", "browser", "self-update"]
+default = ["cloud", "china", "intl", "yolo", "languages", "web-ui", "kanban", "local-voice", "assist-audio", "visualizer", "desktop-extras", "browser", "self-update"]
 # The standard integrations shared by the full, restricted and offline builds.
 # For custom builds, select the individual features instead of this bundle.
 desktop-extras = ["code-index", "desktop-tool", "documents", "execute", "lsp", "mcp", "media-generation", "model-preview", "schedule", "terminal"]

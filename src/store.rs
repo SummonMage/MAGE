@@ -456,6 +456,60 @@ impl Store {
             .unwrap_or_default()
     }
 
+    #[cfg(feature = "web-ui")]
+    pub(crate) fn all_session_summaries(&self) -> rusqlite::Result<Vec<SessionSummary>> {
+        let connection = self.reader.lock().unwrap();
+        let mut statement = connection.prepare(
+            "SELECT id, title, cwd, updated, pinned FROM sessions
+             ORDER BY pinned DESC, updated DESC",
+        )?;
+        statement.query_map([], Self::session_summary)?.collect()
+    }
+
+    #[cfg(feature = "web-ui")]
+    pub(crate) fn session_directory(&self, id: &str) -> rusqlite::Result<Option<PathBuf>> {
+        self.reader
+            .lock()
+            .unwrap()
+            .query_row("SELECT cwd FROM sessions WHERE id = ?1", [id], |r| {
+                r.get::<_, String>(0).map(PathBuf::from)
+            })
+            .optional()
+    }
+
+    #[cfg(feature = "web-ui")]
+    pub(crate) fn web_history(
+        &self,
+        id: &str,
+        before: i64,
+    ) -> anyhow::Result<(String, Vec<crate::session::Entry>, Option<i64>)> {
+        const PAGE: usize = 30;
+        let connection = self.reader.lock().unwrap();
+        let title =
+            connection.query_row("SELECT title FROM sessions WHERE id = ?1", [id], |r| {
+                r.get(0)
+            })?;
+        let mut statement = connection.prepare(
+            "SELECT seq, CASE WHEN length(CAST(data AS BLOB)) <= 65536 THEN data END
+             FROM entries WHERE session = ?1 AND seq < ?2 ORDER BY seq DESC LIMIT ?3",
+        )?;
+        let mut rows = statement
+            .query_map(rusqlite::params![id, before, (PAGE + 1) as i64], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let more = rows.len() > PAGE;
+        rows.truncate(PAGE);
+        let next = rows.last().filter(|_| more).map(|(seq, _)| *seq);
+        let entries = rows.into_iter().rev().filter_map(|(_, data)| {
+            let data = data.as_deref().unwrap_or(
+                r#"{"type":"text","text":"This entry is too large to display in the web UI. Open the conversation in MAGE desktop to read it."}"#,
+            );
+            serde_json::from_str(data).ok()
+        }).collect();
+        Ok((title, entries, next))
+    }
+
     pub fn load_session(&self, id: &str) -> anyhow::Result<SessionRow> {
         let connection = self.reader.lock().unwrap();
         let mut row = connection
@@ -502,15 +556,7 @@ impl Store {
         let connection = self.reader.lock().unwrap();
         let project = project.display().to_string();
         let like = format!("{}%", project.replace('%', "\\%").replace('_', "\\_"));
-        let map = |r: &rusqlite::Row| {
-            Ok(SessionSummary {
-                id: r.get(0)?,
-                title: r.get(1)?,
-                cwd: PathBuf::from(r.get::<_, String>(2)?),
-                updated: r.get(3)?,
-                pinned: r.get::<_, i64>(4)? != 0,
-            })
-        };
+        let map = Self::session_summary;
         let result: rusqlite::Result<Vec<SessionSummary>> =
             match query.map(fts_query).filter(|q| !q.is_empty()) {
                 None => connection
@@ -529,6 +575,16 @@ impl Store {
                     .and_then(|mut s| s.query_map(params![project, like, q], map)?.collect()),
             };
         result.unwrap_or_default()
+    }
+
+    fn session_summary(r: &rusqlite::Row) -> rusqlite::Result<SessionSummary> {
+        Ok(SessionSummary {
+            id: r.get(0)?,
+            title: r.get(1)?,
+            cwd: PathBuf::from(r.get::<_, String>(2)?),
+            updated: r.get(3)?,
+            pinned: r.get::<_, i64>(4)? != 0,
+        })
     }
 
     /// Messages in `project`'s sessions (subagents' left out) that contain the query's
@@ -784,6 +840,36 @@ mod tests {
             Agent::Build,
             "m",
         );
+    }
+
+    #[test]
+    #[cfg(feature = "web-ui")]
+    fn web_history_pages_in_order_and_bounds_large_entries() {
+        let dir = temp_dir();
+        let store = Store::open(&dir.join("mage.db")).unwrap();
+        let mut session = Session::new(&dir);
+        for i in 0..65 {
+            session.entries.push(Entry::Text {
+                text: i.to_string(),
+            });
+        }
+        session.entries.push(Entry::Text {
+            text: "x".repeat(65536),
+        });
+        session.save_to(&store);
+        assert!(store.flush().is_empty());
+        let (_, latest, before) = store.web_history(&session.id, i64::MAX).unwrap();
+        assert_eq!(latest.len(), 30);
+        assert!(matches!(&latest[0], Entry::Text { text } if text == "36"));
+        assert!(matches!(latest.last(), Some(Entry::Text { text }) if text.contains("too large")));
+        let (_, middle, before) = store.web_history(&session.id, before.unwrap()).unwrap();
+        assert_eq!(middle.len(), 30);
+        assert!(matches!(&middle[0], Entry::Text { text } if text == "6"));
+        assert!(matches!(&middle[29], Entry::Text { text } if text == "35"));
+        let (_, first, before) = store.web_history(&session.id, before.unwrap()).unwrap();
+        assert_eq!(first.len(), 6);
+        assert!(matches!(&first[0], Entry::Text { text } if text == "0"));
+        assert!(before.is_none());
     }
 
     #[test]

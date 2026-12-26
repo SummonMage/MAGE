@@ -1555,12 +1555,23 @@ fn http(
 #[cfg(feature = "web-ui")]
 #[test]
 fn the_web_ui_runs_turns_and_relays_approvals() {
-    let env = Env::new("web");
+    let mut env = Env::new("web");
     std::fs::write(
         env.root.join("config/config.toml"),
         "auto_title = false\n[permissions]\nask = [\"write\"]\n",
     )
     .unwrap();
+    let other = env.root.join("another-project");
+    std::fs::create_dir(&other).unwrap();
+    std::fs::write(other.join("marker.txt"), "other-directory-marker").unwrap();
+    let server_project = std::mem::replace(&mut env.project, other.clone());
+    let seed = env.run(&steps(json!([["read", {"path": "marker.txt"}]])), &[]);
+    env.project = server_project;
+    let other_session = seed
+        .iter()
+        .find(|event| event["type"] == "session")
+        .and_then(|event| event["id"].as_str())
+        .unwrap();
     let port = 17_000 + (std::process::id() % 2000) as u16;
     let mut serve = env.command("", &[]);
     // `command` builds `mage run`; serve is its own subcommand with the same environment.
@@ -1613,13 +1624,13 @@ fn the_web_ui_runs_turns_and_relays_approvals() {
     let cookie = format!("mage_token={token}");
 
     // A turn that needs approval: the request comes through, the answer goes back.
-    let steps = steps(json!([["write", {"path": "approved.txt", "content": "approved"}]]));
+    let prompt = steps(json!([["write", {"path": "approved.txt", "content": "approved"}]]));
     let (_, body) = http(
         port,
         "POST",
         "/api/turns",
         Some(&cookie),
-        Some(&json!({"prompt": steps}).to_string()),
+        Some(&json!({"prompt": prompt}).to_string()),
     );
     let turn = serde_json::from_str::<Value>(&body).unwrap()["turn"]
         .as_str()
@@ -1690,7 +1701,17 @@ fn the_web_ui_runs_turns_and_relays_approvals() {
         .next()
         .unwrap();
     let (_, state) = http(port, "GET", "/api/state", Some(&cookie), None);
-    assert!(state.contains(session), "the session is listed: {state}");
+    let state: Value = serde_json::from_str(&state).unwrap();
+    let listed = state["sessions"].as_array().unwrap();
+    for (id, cwd) in [(session, &env.project), (other_session, &other)] {
+        assert!(
+            listed
+                .iter()
+                .any(|s| s["id"] == id && s["cwd"] == cwd.to_str().unwrap()),
+            "{id} was not listed under {}: {state}",
+            cwd.display()
+        );
+    }
     let (_, saved) = http(
         port,
         "GET",
@@ -1702,6 +1723,115 @@ fn the_web_ui_runs_turns_and_relays_approvals() {
     assert_eq!(
         std::fs::read_to_string(env.project.join("approved.txt")).unwrap(),
         "approved"
+    );
+    let (head, saved) = http(
+        port,
+        "GET",
+        &format!("/api/sessions/{other_session}"),
+        Some(&cookie),
+        None,
+    );
+    assert!(
+        head.contains(" 200 ") && saved.contains("other-directory-marker"),
+        "{head}\n{saved}"
+    );
+    let prompt = steps(json!([["read", {"path": "marker.txt"}]]));
+    let (head, body) = http(
+        port,
+        "POST",
+        "/api/turns",
+        Some(&cookie),
+        Some(&json!({"session": other_session, "prompt": prompt}).to_string()),
+    );
+    assert!(head.contains(" 200 "), "{head}\n{body}");
+    let resumed: Value = serde_json::from_str(&body).unwrap();
+    let (head, events) = http(
+        port,
+        "GET",
+        &format!("/api/turns/{}/events", resumed["turn"].as_str().unwrap()),
+        Some(&cookie),
+        None,
+    );
+    assert!(
+        head.contains(" 200 ")
+            && events.contains("other-directory-marker")
+            && events.contains(r#""type":"exit""#),
+        "{head}\n{events}"
+    );
+
+    let password = " a unique test passphrase ";
+    let credentials = serde_json::json!({"username": " tester ", "password": password}).to_string();
+    let (head, _) = http(
+        port,
+        "POST",
+        "/api/account",
+        Some(&cookie),
+        Some(&credentials),
+    );
+    assert!(
+        head.contains(" 204 ") && head.contains("HttpOnly"),
+        "{head}"
+    );
+    assert!(
+        http(port, "GET", "/api/state", Some(&cookie), None)
+            .0
+            .contains(" 401 ")
+    );
+    assert!(
+        http(port, "GET", "/", None, None)
+            .1
+            .contains("Authenticator code")
+    );
+    let (head, _) = http(port, "POST", "/api/login", None, Some(&credentials));
+    assert!(head.contains(" 204 "), "{head}");
+    let trimmed_password =
+        serde_json::json!({"username": "tester", "password": password.trim()}).to_string();
+    assert!(
+        http(port, "POST", "/api/login", None, Some(&trimmed_password))
+            .0
+            .contains(" 401 ")
+    );
+    let session_cookie = head
+        .lines()
+        .find_map(|line| {
+            let (name, value) = line.split_once(": ")?;
+            name.eq_ignore_ascii_case("set-cookie")
+                .then(|| value.split(';').next().unwrap())
+        })
+        .unwrap();
+    assert!(
+        http(port, "GET", "/api/state", Some(session_cookie), None)
+            .0
+            .contains(" 200 ")
+    );
+    assert!(
+        http(
+            port,
+            "POST",
+            "/api/logout",
+            Some(session_cookie),
+            Some("{}")
+        )
+        .0
+        .contains(" 204 ")
+    );
+    assert!(
+        http(port, "GET", "/api/state", Some(session_cookie), None)
+            .0
+            .contains(" 401 ")
+    );
+    let bad = r#"{"username":"tester","password":"bad"}"#;
+    for _ in 0..2 {
+        assert!(
+            http(port, "POST", "/api/login", None, Some(bad))
+                .0
+                .contains(" 401 ")
+        );
+    }
+    let (head, _) = http(port, "POST", "/api/login", None, Some(&credentials));
+    assert!(
+        head.contains(" 429 ") && head.to_ascii_lowercase().contains("retry-after:"),
+        "{head}"
     );
 }
 

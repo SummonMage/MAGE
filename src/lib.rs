@@ -92,6 +92,7 @@ mod schedule;
 mod sdk;
 mod secrets;
 mod session;
+pub mod settings;
 mod skills;
 mod state;
 mod store;

@@ -25,7 +25,7 @@ targets = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]
 ignore-build-dependencies = false
 ignore-dev-dependencies = true
 
-# The private workspace crates (mage and autokan) ship under LICENSE.
+# The private workspace crates ship under LICENSE.
 # Keep checking their dependencies, not the first-party crates themselves.
 [private]
 ignore = true

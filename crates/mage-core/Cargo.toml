@@ -16,6 +16,7 @@ ocrs = { version = "0.14", optional = true, default-features = false, features =
 rten = { version = "0.28", optional = true, default-features = false, features = ["rten_format"] }
 gif = { version = "0.14", optional = true }
 av1 = { package = "mage-av1", path = "../av1", optional = true }
+opus-rs = { version = "=0.1.42", optional = true }
 gpui = { version = "=0.2.2", optional = true, default-features = false, features = [
     "font-kit",
     "wayland",
@@ -82,6 +83,12 @@ rquickjs = { version = "0.9", optional = true, features = ["futures"] }
 # beyond this machine.
 axum = { version = "0.8", optional = true, default-features = false, features = ["http1", "json", "query", "tokio"] }
 axum-server = { version = "0.9", optional = true, features = ["tls-rustls"] }
+if-addrs = { version = "0.14", optional = true }
+rcgen = { version = "0.14", optional = true }
+argon2 = { version = "0.5", optional = true }
+totp-rs = { version = "6", optional = true, features = ["gen_secret"] }
+tempfile = { version = "3", optional = true }
+fs2 = { version = "0.4", optional = true }
 # The kanban (crates/autokan).
 autokan = { path = "../autokan", optional = true, default-features = false }
 # Sending the window's kanban requests to autokan's router in process.
@@ -146,10 +153,10 @@ self-update = ["dep:minisign-verify"]
 terminal = ["desktop", "dep:alacritty_terminal"]
 tree-sitter = ["dep:tree-sitter"]
 # The local desktop assistant is independent of the general desktop tool.
-assist = ["dep:tokio-tungstenite", "dep:unicode-normalization", "dep:x11rb", "dep:xkeysym", "dep:zbus", "dep:gif", "dep:ashpd", "dep:pipewire", "dep:windows", "dep:objc2", "dep:block2", "dep:objc2-foundation", "dep:core-foundation", "dep:core-graphics", "dep:foreign-types", "dep:wayland-client", "dep:wayland-protocols"]
+assist = ["dep:fs2", "dep:tokio-tungstenite", "dep:unicode-normalization", "dep:x11rb", "dep:xkeysym", "dep:zbus", "dep:gif", "dep:ashpd", "dep:pipewire", "dep:windows", "dep:objc2", "dep:block2", "dep:objc2-foundation", "dep:core-foundation", "dep:core-graphics", "dep:foreign-types", "dep:wayland-client", "dep:wayland-protocols"]
 assist-audio = ["assist", "dep:cpal"]
 assist-ocr = ["assist", "dep:ocrs", "dep:rten"]
-assist-webm = ["assist", "dep:av1"]
+assist-webm = ["assist", "dep:av1", "dep:opus-rs"]
 # Code intelligence: one tree-sitter grammar per language.
 lang-rust = ["tree-sitter", "dep:tree-sitter-rust"]
 lang-typescript = ["tree-sitter", "dep:tree-sitter-typescript"]
@@ -175,7 +182,7 @@ kanban = ["dep:autokan", "dep:tower", "dep:axum"]
 # Autokan's SAML sign-in (needs the libxml2 and xmlsec1 C libraries to build).
 kanban-saml = ["kanban", "autokan/saml"]
 # The web UI: mage in a browser, served by mage itself (off until turned on).
-web-ui = ["dep:axum", "dep:axum-server"]
+web-ui = ["dep:axum", "dep:axum-server", "dep:if-addrs", "dep:rcgen", "dep:argon2", "dep:totp-rs", "dep:tempfile", "dep:fs2"]
 # YOLO mode: run every tool call without asking (except deny rules), in the window
 # and as `mage run --permission-mode auto`. Leave it out for builds that must keep a
 # human approving risky actions.
@@ -204,9 +211,11 @@ windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Security",
     "Win32_Security_Authorization",
+    "Win32_Security_Credentials",
     "Win32_System_Console",
     "Win32_System_JobObjects",
     "Win32_System_Threading",
+    "Win32_System_WindowsProgramming",
 ] }
 
 # macOS: compile GPUI's Metal shaders at startup instead of at build time (newer Xcode
@@ -222,6 +231,10 @@ foreign-types = { version = "0.5", optional = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows = { version = "0.62.2", optional = true, features = [
+    "Win32_Security_Authorization", "Win32_System_SystemServices", "Win32_System_SystemInformation",
+    "Win32_Storage_FileSystem", "Win32_Storage_Packaging_Appx",
+    "Win32_UI_Shell", "Win32_UI_Shell_Common",
+    "Win32_System_RemoteDesktop",
     "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Graphics_Dwm", "Win32_Security",
     "Win32_System_Com", "Win32_System_Console", "Win32_System_Ole", "Win32_System_Threading", "Win32_System_Variant",
     "Win32_System_StationsAndDesktops", "Win32_UI_Accessibility", "Win32_UI_HiDpi",

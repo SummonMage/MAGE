@@ -303,6 +303,17 @@ impl std::error::Error for TokenError {}
 /// Signs in through the browser: `open` is given the address to visit. Returns the
 /// account's email.
 pub async fn sign_in(http: &reqwest::Client, open: impl FnOnce(&str)) -> anyhow::Result<String> {
+    sign_in_with_browser(http, |url| {
+        open(url);
+        Ok(())
+    })
+    .await
+}
+
+pub(crate) async fn sign_in_with_browser(
+    http: &reqwest::Client,
+    open: impl FnOnce(&str) -> std::io::Result<()>,
+) -> anyhow::Result<String> {
     let mut saved = load();
     if saved.host_id.is_empty() {
         saved.host_id = format!("urn:uuid:{}", uuid::Uuid::new_v4());
@@ -322,7 +333,7 @@ pub async fn sign_in(http: &reqwest::Client, open: impl FnOnce(&str)) -> anyhow:
             listener.local_addr()?.port()
         ),
     };
-    open(&authorize_url(&saved, &attempt));
+    open(&authorize_url(&saved, &attempt)).context("opening the browser for ChatGPT sign-in")?;
     let address = tokio::time::timeout(
         std::time::Duration::from_secs(600),
         crate::oauth_callback::accept_callback(&listener, "/auth/callback", "ChatGPT"),

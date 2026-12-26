@@ -171,6 +171,7 @@ pub struct Config {
 pub struct DesktopSettings {
     pub enabled: bool,
     pub backend: Option<String>,
+    pub wake_word: bool,
     pub ui_language: Option<String>,
     pub language: Option<String>,
 }
@@ -971,11 +972,23 @@ pub fn remove_user_top_value(keys: &[&str]) -> anyhow::Result<PathBuf> {
 
 /// Sets a top-level key in the user's own config file.
 pub fn set_user_top_value(key: &str, value: toml_edit::Value) -> anyhow::Result<PathBuf> {
+    set_user_top_values([(key, Some(value))])
+}
+
+pub(crate) fn set_user_top_values<'a>(
+    values: impl IntoIterator<Item = (&'a str, Option<toml_edit::Value>)>,
+) -> anyhow::Result<PathBuf> {
     let path = global_dir()
         .ok_or_else(|| anyhow::anyhow!("no config folder"))?
         .join("config.toml");
     let mut doc = read_doc(&path)?;
-    doc[key] = toml_edit::Item::Value(value);
+    for (key, value) in values {
+        if let Some(value) = value {
+            doc[key] = toml_edit::Item::Value(value);
+        } else {
+            doc.remove(key);
+        }
+    }
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }

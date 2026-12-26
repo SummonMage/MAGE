@@ -99,13 +99,13 @@ impl Workspace {
         Selection {
             model: std::env::var("MAGE_MODEL")
                 .ok()
+                .or_else(|| self.config.model.clone())
                 // The last model picked, while its provider is still configured.
                 .or_else(|| {
                     crate::state::State::load()
                         .model
                         .filter(|m| self.registry.resolve(m).is_ok())
                 })
-                .or_else(|| self.config.model.clone())
                 .or_else(|| self.registry.default_model()),
             effort: self
                 .config

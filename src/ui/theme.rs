@@ -117,6 +117,30 @@ fn p() -> &'static Palette {
     unsafe { &*CURRENT.load(std::sync::atomic::Ordering::Relaxed) }
 }
 
+#[cfg(feature = "web-ui")]
+pub(crate) fn web_css() -> String {
+    let p = p();
+    let scheme = if p.bg >> 16 > 0x80 { "light" } else { "dark" };
+    format!(
+        ":root{{color-scheme:{scheme};--bg:#{:06x};--raised:#{:06x};--high:#{:06x};--input:#{:06x};--text:#{:06x};--muted:#{:06x};--border:#{:06x};--primary:#{:06x};--selected:#{:06x};--error:#{:06x};--success:#{:06x};--soft:#{:06x};--secondary:#{:06x};--warning:#{:06x};--code:#{:06x};}}",
+        p.bg,
+        p.raised,
+        p.raised_high,
+        p.prompt_bg,
+        p.text,
+        p.muted,
+        p.border,
+        p.primary,
+        p.selected_bg,
+        p.error,
+        p.success,
+        p.text_soft,
+        p.secondary,
+        p.warning,
+        p.md_code,
+    )
+}
+
 /// Picks the palette: `MAGE_THEME`, then the Settings choice, then the config.
 pub fn init_palette(name: Option<&str>) {
     let chosen = crate::state::State::load().theme;

@@ -23,23 +23,140 @@ use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 
 const PAGE: &str = include_str!("web.html");
+const LOGIN_PAGE: &str = include_str!("web/login.html");
+mod auth;
+mod tls;
+
+fn new_token() -> String {
+    uuid::Uuid::new_v4().simple().to_string()
+}
 
 pub struct Options {
     pub project: PathBuf,
     pub addr: SocketAddr,
     /// A model for new turns (`provider/model`), else the project's default.
     pub model: Option<String>,
-    /// PEM certificate and key, for HTTPS.
+    /// Custom PEM certificate and key. Non-loopback listeners otherwise generate their own.
     pub tls: Option<(PathBuf, PathBuf)>,
 }
 
 /// A running server: its link, and a handle that stops it.
 pub struct Server {
-    pub url: String,
+    base: String,
+    shared: Arc<Shared>,
     handle: axum_server::Handle<SocketAddr>,
 }
 
+#[cfg(feature = "desktop")]
+#[derive(Default, Deserialize)]
+#[serde(default)]
+pub(crate) struct DesktopListener {
+    web_ui_host: Option<std::net::IpAddr>,
+    web_ui_port: Option<u16>,
+    web_ui_tls_cert: Option<PathBuf>,
+    web_ui_tls_key: Option<PathBuf>,
+}
+
+#[cfg(feature = "desktop")]
+impl DesktopListener {
+    /// Network exposure and TLS are controlled by the user's own config.
+    pub(crate) fn load() -> anyhow::Result<Self> {
+        match crate::config::global_config_path().map(std::fs::read_to_string) {
+            Some(Ok(text)) => Ok(toml::from_str(&text)?),
+            Some(Err(error)) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
+            _ => Ok(Self::default()),
+        }
+    }
+
+    pub(crate) fn address(&self, workspace_port: Option<u16>) -> SocketAddr {
+        SocketAddr::new(
+            self.web_ui_host
+                .unwrap_or(std::net::Ipv4Addr::LOCALHOST.into()),
+            self.web_ui_port.or(workspace_port).unwrap_or(7420),
+        )
+    }
+
+    pub(crate) fn tls(self) -> anyhow::Result<Option<(PathBuf, PathBuf)>> {
+        match (self.web_ui_tls_cert, self.web_ui_tls_key) {
+            (Some(cert), Some(key)) if cert.is_absolute() && key.is_absolute() => {
+                Ok(Some((cert, key)))
+            }
+            (None, None) => Ok(None),
+            _ => anyhow::bail!("Set both web_ui_tls_cert and web_ui_tls_key to absolute paths."),
+        }
+    }
+}
+
+#[cfg(feature = "desktop")]
+pub(crate) fn parse_desktop_address(host: &str, port: &str) -> anyhow::Result<SocketAddr> {
+    let host = host
+        .trim()
+        .parse::<std::net::IpAddr>()
+        .map_err(|_| anyhow::anyhow!("Enter an IPv4 or IPv6 address, such as 127.0.0.1 or ::1."))?;
+    let port = port
+        .trim()
+        .parse::<u16>()
+        .ok()
+        .filter(|&port| port != 0)
+        .ok_or_else(|| anyhow::anyhow!("Enter a port from 1 to 65535."))?;
+    Ok(SocketAddr::new(host, port))
+}
+
+#[cfg(all(test, feature = "desktop"))]
+mod listener_tests {
+    use super::*;
+
+    #[test]
+    fn desktop_listener_uses_global_preferences_before_workspace_port() {
+        let default = DesktopListener::default();
+        assert_eq!(default.address(None).to_string(), "127.0.0.1:7420");
+        assert_eq!(default.address(Some(8000)).port(), 8000);
+        let saved: DesktopListener =
+            toml::from_str("web_ui_host = '::1'\nweb_ui_port = 9000").unwrap();
+        assert_eq!(saved.address(Some(8000)).to_string(), "[::1]:9000");
+    }
+
+    #[test]
+    fn desktop_listener_validates_address_and_port_fields() {
+        assert_eq!(
+            parse_desktop_address(" 0.0.0.0 ", " 65535 ")
+                .unwrap()
+                .to_string(),
+            "0.0.0.0:65535"
+        );
+        assert!(parse_desktop_address("::1", "1").is_ok());
+        for host in ["", "localhost", "127.0.0.1:7420", "256.0.0.1"] {
+            assert!(parse_desktop_address(host, "7420").is_err(), "{host:?}");
+        }
+        for port in ["", "0", "-1", "65536", "http"] {
+            assert!(
+                parse_desktop_address("127.0.0.1", port).is_err(),
+                "{port:?}"
+            );
+        }
+    }
+}
+
+#[derive(serde::Serialize)]
+pub(crate) struct DesktopActivity {
+    pub label: String,
+    pub elapsed: u64,
+}
+
 impl Server {
+    #[cfg(feature = "desktop")]
+    pub(crate) fn set_desktop_activity(&self, activity: HashMap<String, DesktopActivity>) {
+        *self.shared.desktop_activity.lock().unwrap() = activity;
+    }
+
+    pub fn url(&self) -> String {
+        if self.shared.auth.lock().unwrap().configured() {
+            self.base.clone()
+        } else {
+            format!("{}?token={}", self.base, self.shared.token)
+        }
+    }
+
     pub fn stop(&self) {
         self.handle.shutdown();
     }
@@ -51,7 +168,9 @@ struct Shared {
     model: Option<String>,
     /// Served over HTTPS: the cookie is `Secure`.
     https: bool,
+    auth: Mutex<auth::Auth>,
     turns: Mutex<HashMap<String, Arc<Turn>>>,
+    desktop_activity: Mutex<HashMap<String, DesktopActivity>>,
 }
 
 /// Carries each new line of a turn, with its number.
@@ -69,43 +188,58 @@ struct Turn {
 
 /// Starts the server; returns once it's listening.
 pub async fn start(options: Options) -> anyhow::Result<Server> {
-    let loopback = options.addr.ip().is_loopback();
-    if !loopback && options.tls.is_none() {
-        anyhow::bail!(
-            "the web UI listens beyond this machine only over HTTPS: give it a certificate \
-             (--tls-cert and --tls-key), or reach it through an SSH tunnel"
-        );
-    }
-    let token = uuid::Uuid::new_v4().simple().to_string();
+    let tls = tls::config(options.addr.ip(), options.tls).await?;
+    let https = tls.is_some();
+    let token = new_token();
+    let auth = auth::Auth::load()?;
     let shared = Arc::new(Shared {
         project: options.project,
         token: token.clone(),
         model: options.model,
-        https: options.tls.is_some(),
+        https,
+        auth: Mutex::new(auth),
         turns: Mutex::default(),
+        desktop_activity: Mutex::default(),
     });
     let app = Router::new()
         .route("/", get(page))
+        .route(
+            "/style.css",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/css")],
+                    include_str!("web/style.css"),
+                )
+            }),
+        )
+        .route("/theme.css", get(theme))
+        .route(
+            "/api/login",
+            post(auth::login).layer(axum::extract::DefaultBodyLimit::max(4096)),
+        )
+        .route("/api/logout", post(auth::logout))
+        .route(
+            "/api/account",
+            get(auth::settings)
+                .post(auth::update)
+                .layer(axum::extract::DefaultBodyLimit::max(16384)),
+        )
+        .route("/api/account/enrollment", post(auth::enrollment))
         .route("/api/state", get(state))
+        .route("/api/activity", get(desktop_activity))
         .route("/api/sessions/{id}", get(session))
         .route("/api/generated/{session}/{name}", get(generated))
         .route("/api/turns", post(start_turn))
         .route("/api/turns/{id}/events", get(events))
         .route("/api/turns/{id}/reply", post(reply))
         .route("/api/turns/{id}/stop", post(stop))
-        .with_state(shared);
+        .layer(axum::middleware::from_fn(no_cache))
+        .with_state(shared.clone());
     let handle = axum_server::Handle::new();
     let server_handle = handle.clone();
     let addr = options.addr;
-    let tls = match &options.tls {
-        Some((cert, key)) => {
-            Some(axum_server::tls_rustls::RustlsConfig::from_pem_file(cert, key).await?)
-        }
-        None => None,
-    };
-    let https = tls.is_some();
     tokio::spawn(async move {
-        let service = app.into_make_service();
+        let service = app.into_make_service_with_connect_info::<SocketAddr>();
         let served = match tls {
             Some(tls) => {
                 axum_server::bind_rustls(addr, tls)
@@ -131,31 +265,37 @@ pub async fn start(options: Options) -> anyhow::Result<Server> {
     let host = if bound.ip().is_unspecified() {
         "localhost".to_owned()
     } else {
-        bound.ip().to_string()
+        match bound.ip() {
+            std::net::IpAddr::V4(ip) => ip.to_string(),
+            std::net::IpAddr::V6(ip) => format!("[{ip}]"),
+        }
     };
     let scheme = if https { "https" } else { "http" };
     Ok(Server {
-        url: format!("{scheme}://{host}:{}/?token={token}", bound.port()),
+        base: format!("{scheme}://{host}:{}/", bound.port()),
+        shared,
         handle,
     })
 }
 
+async fn no_cache(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    let mut response = next.run(req).await;
+    for (name, value) in [
+        (header::CACHE_CONTROL, "no-store"),
+        (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        (header::X_FRAME_OPTIONS, "DENY"),
+        (header::REFERRER_POLICY, "no-referrer"),
+    ] {
+        response
+            .headers_mut()
+            .insert(name, axum::http::HeaderValue::from_static(value));
+    }
+    response
+}
+
 /// Whether the request carries the token (the cookie, or `Authorization: Bearer`).
 fn authorized(headers: &HeaderMap, shared: &Shared) -> bool {
-    let bearer = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "));
-    let cookie = headers
-        .get_all(header::COOKIE)
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .flat_map(|v| v.split(';'))
-        .find_map(|c| c.trim().strip_prefix("mage_token="));
-    [bearer, cookie]
-        .into_iter()
-        .flatten()
-        .any(|t| same(t.as_bytes(), shared.token.as_bytes()))
+    shared.auth.lock().unwrap().accepts(headers, &shared.token)
 }
 
 /// Compares in constant time, so the token can't be guessed byte by byte.
@@ -166,7 +306,7 @@ fn same(a: &[u8], b: &[u8]) -> bool {
 fn refuse() -> Response {
     (
         StatusCode::UNAUTHORIZED,
-        "Open the link mage printed (it carries the token).",
+        "Sign in, or open the link MAGE printed if no web account is configured.",
     )
         .into_response()
 }
@@ -181,29 +321,62 @@ async fn page(
     Query(query): Query<TokenQuery>,
     headers: HeaderMap,
 ) -> Response {
+    let configured = shared.auth.lock().unwrap().configured();
     if let Some(token) = query.token {
+        if configured {
+            return Redirect::to("/").into_response();
+        }
         if !same(token.as_bytes(), shared.token.as_bytes()) {
             return refuse();
         }
         // The token moves into a cookie, and out of the address bar and history.
-        let secure = if shared.https { "; Secure" } else { "" };
-        let cookie = format!("mage_token={token}; HttpOnly; SameSite=Strict; Path=/{secure}");
+        let cookie = auth::cookie(&token, 12 * 60 * 60, shared.https);
         return ([(header::SET_COOKIE, cookie)], Redirect::to("/")).into_response();
     }
     if !authorized(&headers, &shared) {
-        return refuse();
+        return if configured {
+            Html(LOGIN_PAGE).into_response()
+        } else {
+            refuse()
+        };
     }
     Html(PAGE).into_response()
+}
+
+async fn theme() -> impl IntoResponse {
+    #[cfg(feature = "desktop")]
+    let css = crate::ui::theme::web_css();
+    #[cfg(not(feature = "desktop"))]
+    let css = "";
+    (
+        [
+            (header::CONTENT_TYPE, "text/css"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        css,
+    )
+}
+
+async fn desktop_activity(State(shared): State<Arc<Shared>>, headers: HeaderMap) -> Response {
+    if !authorized(&headers, &shared) {
+        return refuse();
+    }
+    (
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(&*shared.desktop_activity.lock().unwrap()),
+    )
+        .into_response()
 }
 
 async fn state(State(shared): State<Arc<Shared>>, headers: HeaderMap) -> Response {
     if !authorized(&headers, &shared) {
         return refuse();
     }
-    let project = shared.project.clone();
-    let sessions = tokio::task::spawn_blocking(move || crate::session::Session::list(&project))
-        .await
-        .unwrap_or_default();
+    let Ok(Ok(sessions)) =
+        tokio::task::spawn_blocking(|| crate::store::get().all_session_summaries()).await
+    else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
     let running: Vec<String> = shared
         .turns
         .lock()
@@ -215,24 +388,34 @@ async fn state(State(shared): State<Arc<Shared>>, headers: HeaderMap) -> Respons
         "project": shared.project.display().to_string(),
         "model": shared.model,
         "running": running,
-        "sessions": sessions.iter().take(100).map(|s| json!({"id": s.id, "title": s.title, "updated": s.updated})).collect::<Vec<_>>(),
+        "sessions": sessions.iter().filter(|s| !s.id.starts_with("sub-")).map(|s| json!({
+            "id": s.id, "title": s.title, "updated": s.updated, "cwd": s.cwd.display().to_string(),
+        })).collect::<Vec<_>>(),
     }))
     .into_response()
+}
+
+#[derive(Deserialize)]
+struct HistoryQuery {
+    before: Option<i64>,
 }
 
 async fn session(
     State(shared): State<Arc<Shared>>,
     UrlPath(id): UrlPath<String>,
+    Query(query): Query<HistoryQuery>,
     headers: HeaderMap,
 ) -> Response {
     if !authorized(&headers, &shared) {
         return refuse();
     }
-    let loaded = tokio::task::spawn_blocking(move || crate::session::Session::load(&id)).await;
+    let loaded = tokio::task::spawn_blocking(move || {
+        crate::store::get().web_history(&id, query.before.unwrap_or(i64::MAX))
+    })
+    .await;
     match loaded {
-        Ok(Ok(session)) => {
-            Json(json!({"id": session.id, "title": session.title, "entries": session.entries}))
-                .into_response()
+        Ok(Ok((title, entries, before))) => {
+            Json(json!({"title": title, "entries": entries, "before": before})).into_response()
         }
         _ => (StatusCode::NOT_FOUND, "no such session").into_response(),
     }
@@ -291,16 +474,47 @@ async fn start_turn(
     if body.prompt.trim().is_empty() {
         return (StatusCode::BAD_REQUEST, "empty prompt").into_response();
     }
+    let session = body.session.filter(|id| !id.is_empty());
+    if session
+        .as_ref()
+        .is_some_and(|id| shared.desktop_activity.lock().unwrap().contains_key(id))
+    {
+        return (
+            StatusCode::CONFLICT,
+            "This chat is running in the desktop app.",
+        )
+            .into_response();
+    }
+    let directory = if let Some(id) = session.as_ref().cloned() {
+        match tokio::task::spawn_blocking(move || crate::store::get().session_directory(&id)).await
+        {
+            Ok(Ok(Some(dir))) => dir,
+            Ok(Ok(None)) => return (StatusCode::NOT_FOUND, "no such session").into_response(),
+            _ => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        }
+    } else {
+        shared.project.clone()
+    };
+    if !tokio::fs::metadata(&directory)
+        .await
+        .is_ok_and(|meta| meta.is_dir())
+    {
+        return (
+            StatusCode::CONFLICT,
+            "The working directory is unavailable.",
+        )
+            .into_response();
+    }
     let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("mage"));
     let mut command = crate::procs::tokio_command(exe);
-    command.arg("-C").arg(&shared.project).args([
+    command.arg("-C").arg(&directory).args([
         "run",
         "--format",
         "json",
         "--permission-prompt",
         "stdio",
     ]);
-    if let Some(id) = body.session.as_deref().filter(|s| !s.is_empty()) {
+    if let Some(id) = session.as_deref() {
         command.args(["-s", id]);
     }
     if let Some(model) = &shared.model {
@@ -409,7 +623,11 @@ async fn events(
         let ended = is_exit(&line);
         Some((Ok(event(seq, line)), (live, ended)))
     });
-    Sse::new(futures::StreamExt::chain(backlog, live))
+    use futures::StreamExt;
+    let stream = backlog
+        .chain(live)
+        .take_while(move |_| std::future::ready(authorized(&headers, &shared)));
+    Sse::new(stream)
         .keep_alive(axum::response::sse::KeepAlive::default())
         .into_response()
 }

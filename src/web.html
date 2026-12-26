@@ -13,20 +13,26 @@
   * { box-sizing: border-box; }
   html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text);
     font: 14px/1.5 "Fira Mono", "JetBrains Mono", ui-monospace, Menlo, Consolas, monospace; }
-  button, textarea, input { font: inherit; color: inherit; }
+  button, textarea, input, select { font: inherit; color: inherit; }
   #app { display: flex; height: 100%; }
   #side { width: 280px; flex: none; background: var(--raised); border-right: 1px solid var(--border);
     display: flex; flex-direction: column; min-height: 0; }
   #side header { padding: 14px 16px; border-bottom: 1px solid var(--border); }
   #side header b { color: var(--primary); }
   #project { color: var(--muted); font-size: 12px; word-break: break-all; margin-top: 4px; }
+  #side label { display: block; margin: 10px 16px 4px; color: var(--muted); font-size: 12px; }
+  #directory { margin: 0 16px; padding: 6px 8px; min-width: 0; background: var(--bg);
+    border: 1px solid var(--border); border-radius: 6px; text-overflow: ellipsis; }
   #new { margin: 12px 16px 6px; padding: 6px 10px; background: var(--selected); border: 0; cursor: pointer; text-align: left; }
   #sessions { overflow-y: auto; flex: 1; padding-bottom: 12px; }
   .session { display: block; width: 100%; text-align: left; background: none; border: 0; padding: 7px 16px;
     cursor: pointer; color: var(--soft); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .session:hover { background: var(--high); }
   .session.current { background: var(--selected); color: var(--text); }
-  .session small { display: block; color: var(--muted); font-size: 11px; }
+  .session small { display: block; color: var(--muted); font-size: 11px; overflow: hidden; text-overflow: ellipsis; }
+  .session .desktop-activity, #desktop-status { color: var(--primary); }
+  #desktop-status { font-size: 12px; overflow-wrap: anywhere; }
+  #desktop-status:not(:empty) { margin-top: 6px; }
   #main { flex: 1; display: flex; flex-direction: column; min-width: 0; }
   #transcript { flex: 1; overflow-y: auto; padding: 20px 28px; }
   #transcript > * { max-width: 920px; margin: 0 auto 12px; }
@@ -75,16 +81,46 @@
   }
   #menu { display: none; background: none; border: 0; color: var(--primary); cursor: pointer; padding: 10px 16px 0; text-align: left; }
 </style>
+<meta name="referrer" content="no-referrer">
+<link rel="stylesheet" href="/style.css">
+<link rel="stylesheet" href="/theme.css">
+<style>
+  #app { height: 100dvh; }
+  #toolbar { display: flex; justify-content: space-between; align-items: center; padding: 6px 16px; background: var(--raised); border-bottom: 1px solid var(--border); }
+  #toolbar .action { margin-left: auto; }
+  #new, .session { border-radius: 8px; }
+  .session { margin: 2px 8px; width: calc(100% - 16px); }
+  #transcript { overflow-wrap: anywhere; overscroll-behavior: contain; overflow-anchor: none; }
+  #composer { background: var(--raised); padding-bottom: max(16px, env(safe-area-inset-bottom)); }
+  #prompt { border-radius: 10px; background: var(--input); min-width: 0; }
+  #send, #stop { border-radius: 8px; min-height: 42px; }
+  #history { display: block; margin: 0 auto 16px; }
+  #shade { display: none; }
+  @media (max-width: 760px) {
+    #side.open { inset: 0 auto 0 0; width: min(84vw, 320px); z-index: 4; }
+    #side.open + #shade { display: block; position: fixed; inset: 0; background: #0009; border: 0; z-index: 3; }
+    #menu { font-size: 14px; min-height: 44px; padding: 0; }
+    #prompt { font-size: 16px; }
+    #composer, #toolbar, #transcript { padding-inline: 12px; }
+    .session, #new { min-height: 44px; }
+  }
+</style>
 </head>
 <body>
 <div id="app">
   <aside id="side">
-    <header><b>mage</b><div id="project"></div></header>
-    <button id="new">+ New session</button>
+    <header><b class="brand">MAGE</b><div id="project"></div></header>
+    <label for="directory">Working directory</label>
+    <select id="directory"><option value="">All directories</option></select>
+    <button id="new">+ New conversation</button>
     <nav id="sessions"></nav>
   </aside>
+  <button id="shade" type="button" aria-label="Close conversations"></button>
   <main id="main">
-    <button id="menu">☰ Sessions</button>
+    <div id="toolbar">
+      <button id="menu" aria-controls="side" aria-expanded="false">☰ Conversations</button>
+      <button class="action" id="settings">Settings</button>
+    </div>
     <section id="transcript"></section>
     <div id="composer">
       <form id="form">
@@ -92,10 +128,44 @@
         <button id="send" type="submit">Send</button>
         <button id="stop" type="button">Stop</button>
       </form>
-      <div id="status"></div>
+      <div id="status" role="status"></div>
+      <div id="desktop-status" role="status"></div>
     </div>
   </main>
 </div>
+<dialog id="account" class="access-card" aria-labelledby="account-title">
+  <div class="brand">MAGE</div>
+  <h2 id="account-title">Web access</h2>
+  <p>Protect this web UI with a username and password.</p>
+  <form id="account-form" method="post">
+    <label>Username <input name="username" required maxlength="128" autocomplete="username" autocapitalize="none" autocorrect="off" spellcheck="false"></label>
+    <label id="current-password" hidden>Current password
+      <input name="current_password" type="password" autocomplete="current-password">
+    </label>
+    <label id="current-code" hidden>Current authenticator code
+      <input name="current_code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6">
+    </label>
+    <label>New password (at least 12 characters)
+      <input name="password" type="password" required minlength="12" maxlength="1024" autocomplete="new-password">
+    </label>
+    <label class="check" id="disable-factor" hidden>
+      <input name="disable_totp" type="checkbox"> Disable two-factor authentication
+    </label>
+    <button id="enroll" type="button">Set up authenticator</button>
+    <div id="enrollment" hidden>
+      <p>Add this key to your authenticator app as a time-based, six-digit MAGE account:</p>
+      <code id="setup-key"></code>
+      <label>Code from the new authenticator
+        <input name="code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6">
+      </label>
+      <button id="cancel-enrollment" type="button">Cancel authenticator setup</button>
+    </div>
+    <p class="feedback" role="status"></p>
+    <button id="save-account">Save</button>
+    <button id="close-account" type="button">Close</button>
+    <button id="logout" type="button" hidden>Sign out</button>
+  </form>
+</dialog>
 <script>
 "use strict";
 const $ = (id) => document.getElementById(id);
@@ -106,13 +176,17 @@ let source = null;
 let liveText = null;
 let liveThinking = null;
 const tools = new Map();
+let opening = null;
+let historyTarget = null;
+let sending = false;
 
-async function api(path, body) {
+async function api(path, body, signal) {
   const options = body === undefined ? {} : {
     method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
   };
-  const response = await fetch(path, { credentials: "same-origin", ...options });
-  if (response.status === 401) { status("Not signed in: open the link mage printed."); throw new Error("401"); }
+  const response = await fetch(path, { credentials: "same-origin", signal, ...options });
+  if (response.status === 429)
+    throw new Error(`Too many attempts. Try again in ${response.headers.get("Retry-After") || 60} seconds.`);
   if (!response.ok) throw new Error(await response.text());
   return response.status === 204 ? null : response.json();
 }
@@ -128,13 +202,21 @@ function markdown(text) {
   const parts = String(text).split(/```[^\n]*\n?/);
   return parts.map((part, i) => {
     if (i % 2) return `<pre><code>${escape(part.replace(/\n$/, ""))}</code></pre>`;
-    return escape(part)
-      .replace(/`([^`\n]+)`/g, "<code>$1</code>")
-      .replace(/\*\*([^*\n]+)\*\*/g, "<b>$1</b>")
-      .replace(/^#{1,6} (.*)$/gm, "<h3>$1</h3>")
-      .replace(/\[([^\]]+)\]\((https?:[^)\s]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>')
-      .replace(/^[-*] (.*)$/gm, "• $1")
-      .replace(/\n/g, "<br>");
+    return part.split("\n").map((line) => {
+      const heading = /^#{1,6} (.*)$/.exec(line);
+      const prose = (heading ? heading[1] : line).replace(/^[-*] /, "• ");
+      const tokens = /`([^`]+)`|\*\*([^*]+)\*\*|\[([^\]]+)\]\((https?:[^)\s]+)\)/g;
+      let from = 0, result = "";
+      for (const token of prose.matchAll(tokens)) {
+        result += escape(prose.slice(from, token.index));
+        if (token[1]) result += `<code>${escape(token[1])}</code>`;
+        else if (token[2]) result += `<b>${escape(token[2])}</b>`;
+        else result += `<a href="${escape(token[4])}" target="_blank" rel="noopener noreferrer">${escape(token[3])}</a>`;
+        from = token.index + token[0].length;
+      }
+      result += escape(prose.slice(from));
+      return heading ? `<h3>${result}</h3>` : result;
+    }).join("<br>");
   }).join("");
 }
 
@@ -142,6 +224,10 @@ function add(html, cls) {
   const div = document.createElement("div");
   if (cls) div.className = cls;
   div.innerHTML = html;
+  if (historyTarget) {
+    historyTarget.appendChild(div);
+    return div;
+  }
   const atBottom = transcript.scrollHeight - transcript.scrollTop - transcript.clientHeight < 80;
   transcript.appendChild(div);
   if (atBottom) transcript.scrollTop = transcript.scrollHeight;
@@ -186,40 +272,138 @@ function renderEntry(e) {
   }
 }
 
-async function refresh() {
-  const state = await api("/api/state");
-  $("project").textContent = state.project;
-  const list = $("sessions");
-  list.innerHTML = "";
-  for (const s of state.sessions) {
-    const b = document.createElement("button");
-    b.className = "session" + (s.id === current ? " current" : "");
-    const when = new Date(s.updated * 1000).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
-    b.innerHTML = `${escape(s.title)}<small>${when}</small>`;
-    b.onclick = () => { $("side").classList.remove("open"); open(s.id); };
-    list.appendChild(b);
+let sessions = [];
+const directory = $("directory");
+let activity = {};
+const activityRows = new Map();
+
+function showActivity() {
+  for (const [id, row] of activityRows) {
+    const label = activity[id]?.label;
+    row.textContent = label ? `● ${label}` : "";
+  }
+  const active = activity[current];
+  const line = $("desktop-status");
+  const label = active ? `● ${active.label.replace(/…$/, "")}… ${active.elapsed}s` : "";
+  if (line.textContent !== label) line.textContent = label;
+}
+
+async function pollActivity() {
+  try {
+    const previous = activity;
+    activity = await api("/api/activity");
+    showActivity();
+    if (current && previous[current] && !activity[current] && !turn && !sending) {
+      open(current);
+    } else if (Object.keys(activity).some(id => !previous[id] && !sessions.some(s => s.id === id))) {
+      await refresh();
+    }
+  } catch (_) {
+    // Keep the last known activity until the connection recovers.
+  } finally {
+    setTimeout(pollActivity, 1000);
   }
 }
 
+async function refresh() {
+  const state = await api("/api/state");
+  $("project").textContent = state.project;
+  sessions = state.sessions;
+  const selected = directory.value;
+  const paths = [...new Set(sessions.map(s => s.cwd).filter(Boolean))].sort();
+  directory.replaceChildren(new Option("All directories", ""), ...paths.map(path => new Option(path, path)));
+  directory.value = paths.includes(selected) ? selected : "";
+  renderSessions();
+}
+
+function renderSessions() {
+  const list = $("sessions");
+  const buttons = document.createDocumentFragment();
+  activityRows.clear();
+  for (const s of sessions) {
+    if (directory.value && s.cwd !== directory.value) continue;
+    const b = document.createElement("button");
+    b.className = "session" + (s.id === current ? " current" : "");
+    b.title = s.cwd ? `${s.title}\n${s.cwd}` : s.title;
+    const when = new Date(s.updated * 1000).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
+    const detail = document.createElement("small");
+    detail.textContent = !directory.value && s.cwd ? `${when} · ${s.cwd}` : when;
+    const live = document.createElement("small");
+    live.className = "desktop-activity";
+    activityRows.set(s.id, live);
+    b.append(s.title, detail, live);
+    b.onclick = () => { drawer(false); open(s.id); };
+    buttons.append(b);
+  }
+  list.replaceChildren(buttons);
+  showActivity();
+}
+
+directory.onchange = renderSessions;
+
 async function open(id) {
-  if (turn) return status("A turn is running; stop it or wait.");
+  if (turn || sending) return status("A turn is running; stop it or wait.");
+  opening?.abort();
+  const controller = opening = new AbortController();
   current = id;
+  showActivity();
   history.replaceState(null, "", id ? "#" + id : location.pathname);
   transcript.innerHTML = "";
   tools.clear();
   liveText = liveThinking = null;
+  status(id ? "Loading conversation…" : "New conversation");
+  $("send").disabled = Boolean(id);
   if (id) {
     try {
-      const session = await api("/api/sessions/" + encodeURIComponent(id));
+      const session = await api("/api/sessions/" + encodeURIComponent(id), undefined, controller.signal);
+      if (controller !== opening) return;
       document.title = session.title + " · mage";
-      session.entries.forEach(renderEntry);
+      transcript.append(historyPage(session.entries));
+      if (session.before !== null) transcript.prepend(historyButton(id, session.before, controller));
       transcript.scrollTop = transcript.scrollHeight;
-    } catch (error) { status("Couldn't open the session: " + error.message); }
+      status("");
+    } catch (error) {
+      if (controller !== opening) return;
+      status("Couldn't open the session: " + error.message);
+      return;
+    }
   } else {
     document.title = "mage";
   }
+  $("send").disabled = false;
   refresh().catch(() => {});
-  $("prompt").focus();
+  if (matchMedia("(pointer: fine)").matches) $("prompt").focus();
+}
+
+function historyPage(entries) {
+  const fragment = document.createDocumentFragment();
+  historyTarget = fragment;
+  try { entries.forEach(renderEntry); }
+  finally { historyTarget = null; }
+  return fragment;
+}
+
+function historyButton(id, before, controller) {
+  const button = document.createElement("button");
+  button.id = "history";
+  button.className = "action";
+  button.textContent = "Load earlier messages";
+  button.onclick = async () => {
+    button.disabled = true;
+    try {
+      const page = await api(`/api/sessions/${encodeURIComponent(id)}?before=${before}`, undefined, controller.signal);
+      if (controller !== opening) return;
+      const top = transcript.scrollTop, height = transcript.scrollHeight;
+      button.replaceWith(historyPage(page.entries));
+      if (page.before !== null) transcript.prepend(historyButton(id, page.before, controller));
+      transcript.scrollTop = top + transcript.scrollHeight - height;
+    } catch (error) {
+      if (controller !== opening) return;
+      status("Couldn't load earlier messages: " + error.message);
+      button.disabled = false;
+    }
+  };
+  return button;
 }
 
 function permissionCard(request) {
@@ -315,15 +499,18 @@ function finish() {
 }
 
 async function send(text) {
-  if (!text.trim() || turn) return;
-  $("prompt").value = "";
-  autosize();
-  add(escape(text), "user");
-  transcript.scrollTop = transcript.scrollHeight;
+  if (!text.trim() || turn || sending || $("send").disabled) return;
+  if (activity[current]) return status("This chat is running in the desktop app.");
+  sending = true;
   try {
     const started = await api("/api/turns", { prompt: text, session: current });
     turn = started.turn;
   } catch (error) { return status("Couldn't start the turn: " + error.message); }
+  finally { sending = false; }
+  if ($("prompt").value === text) $("prompt").value = "";
+  autosize();
+  add(escape(text), "user");
+  transcript.scrollTop = transcript.scrollHeight;
   document.body.classList.add("running");
   status("Running…");
   source = new EventSource(`/api/turns/${turn}/events`);
@@ -343,9 +530,81 @@ $("prompt").addEventListener("keydown", (e) => {
 });
 $("prompt").addEventListener("input", autosize);
 $("stop").onclick = () => turn && api(`/api/turns/${turn}/stop`, {}).then(() => status("Stopping…")).catch(() => {});
-$("new").onclick = () => { $("side").classList.remove("open"); open(null); };
-$("menu").onclick = () => $("side").classList.toggle("open");
+$("new").onclick = () => { drawer(false); open(null); };
+function drawer(open) {
+  $("side").classList.toggle("open", open);
+  $("menu").setAttribute("aria-expanded", String(open));
+}
+$("menu").onclick = () => drawer(!$("side").classList.contains("open"));
+$("shade").onclick = () => { drawer(false); $("menu").focus(); };
+document.addEventListener("keydown", (event) => {
+  if (event.key === "Escape" && $("side").classList.contains("open")) $("shade").click();
+});
+const account = $("account");
+const accountForm = $("account-form");
+const feedback = accountForm.querySelector(".feedback");
+let secret = null;
+function resetEnrollment() {
+  secret = null;
+  $("setup-key").textContent = "";
+  $("enrollment").hidden = true;
+  accountForm.elements.code.value = "";
+  accountForm.elements.code.required = false;
+}
+async function showSettings() {
+  if (account.open) return;
+  accountForm.reset();
+  resetEnrollment();
+  feedback.textContent = "";
+  $("save-account").disabled = true;
+  account.showModal();
+  try {
+    const state = await api("/api/account");
+    accountForm.elements.username.value = state.username || "";
+    $("current-password").hidden = $("logout").hidden = !state.username;
+    $("current-code").hidden = $("disable-factor").hidden = !state.totp;
+    accountForm.elements.current_password.required = Boolean(state.username);
+    accountForm.elements.current_code.required = state.totp;
+    $("save-account").disabled = false;
+  } catch (error) { feedback.textContent = error.message; }
+}
+$("settings").onclick = showSettings;
+$("close-account").onclick = () => account.close();
+account.onclose = () => { accountForm.reset(); resetEnrollment(); };
+$("cancel-enrollment").onclick = resetEnrollment;
+$("enroll").onclick = async () => {
+  try {
+    const setup = await api("/api/account/enrollment", {});
+    if (!account.open) return;
+    secret = setup.secret;
+    $("setup-key").textContent = secret;
+    $("enrollment").hidden = false;
+    accountForm.elements.disable_totp.checked = false;
+    accountForm.elements.code.required = true;
+    accountForm.elements.code.focus();
+  } catch (error) { feedback.textContent = error.message; }
+};
+accountForm.onsubmit = async (event) => {
+  event.preventDefault();
+  const button = $("save-account");
+  button.disabled = true;
+  try {
+    await api("/api/account", {
+      ...Object.fromEntries(new FormData(accountForm)),
+      secret,
+      disable_totp: !secret && accountForm.elements.disable_totp.checked,
+    });
+    account.close();
+    status("Web access settings saved. Other browsers have been signed out.");
+  } catch (error) { feedback.textContent = error.message; }
+  finally { button.disabled = false; }
+};
+$("logout").onclick = async () => {
+  try { await api("/api/logout", {}); location.assign("/"); }
+  catch (error) { feedback.textContent = error.message; }
+};
 open(current);
+pollActivity();
 </script>
 </body>
 </html>

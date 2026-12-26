@@ -95,13 +95,57 @@ mage serve --host 0.0.0.0 --tls-cert cert.pem --tls-key key.pem
 ```
 
 or turn on **Web UI** in Settings (ctrl-,), which serves it while the window is open;
-`/web` copies the link. It's off until you turn it on. The page lists this project's
-sessions (the same ones the window has), shows their transcripts, and runs turns:
+`/web` copies the link. It's off until you turn it on. The page lists chats from
+all working directories in your MAGE history. Use the **Working directory**
+dropdown to filter the list to one exact directory. The page shows transcripts and runs turns:
 answers stream in, and approvals and the model's questions come up as cards to answer.
-Each turn runs as `mage run` would, with the project's settings.
+Each turn runs as `mage run` would, in the chat's saved working directory.
+New chats start in the directory where the web UI was launched, regardless of the filter.
+When the web UI is started from the desktop app, it also shows live activity for
+desktop turns, including background tabs. Open a running chat to see its elapsed
+time; its transcript refreshes when the turn ends. Approve desktop tool requests
+in the desktop app.
 
-Only the link opens it: it carries a random token (new each start), which becomes a
-cookie (HttpOnly, SameSite=Strict), and every request needs it. It listens on this
-machine only, unless it has a certificate to serve HTTPS with; to reach it from
-elsewhere without one, use an SSH tunnel (`ssh -L 7420:localhost:7420 host`). Builds
-without the `web-ui` feature leave it out.
+The web UI follows the desktop palette and puts conversations in a drawer on
+small screens. It opens the latest 30 transcript entries first. Choose **Load
+earlier messages** for more; exceptionally large individual entries stay in the
+desktop transcript.
+
+Open the generated link initially, then choose **Settings → Web access** to
+set a username and password. **Set up authenticator** adds optional TOTP: enter
+the displayed key in your authenticator app, then confirm with a six-digit
+code. Wait for a fresh code after setup or after using one in another browser.
+Once saved, the startup token no longer grants access. Sessions last up to 12
+hours and are revoked by sign-out, credential changes, or a server restart.
+The listener allows five login or credential-update attempts per minute per
+connecting IP and 30 total. It does not trust forwarded IP headers.
+
+Only one web listener can run per MAGE configuration directory. If you lose
+your credentials or authenticator, stop the web UI and move `web-account.json`
+out of that directory, then restart and set up access from the new bootstrap
+link. Keep any backup private; it contains the authenticator secret.
+
+The listener defaults to HTTP on loopback. Network listeners use HTTPS with a
+self-signed certificate by default. Browsers won't trust it automatically;
+verify the certificate before accepting it. You can also use an SSH tunnel
+(`ssh -L 7420:localhost:7420 host`) to the loopback listener. Builds without the
+`web-ui` feature leave it out.
+
+For the desktop-launched web UI, open **Settings → Access**, enter the **Bind
+address** and **Port**, then click **Save**. If the web UI is already running,
+toggle it off and back on to apply the change. This saves both values in your
+global MAGE `config.toml`:
+
+```toml
+web_ui_host = "0.0.0.0"
+web_ui_port = 7420
+```
+
+Use a specific interface address instead of `0.0.0.0` to restrict the listener.
+On your phone, open `https://` followed by the server's LAN address and port,
+not `localhost` or `0.0.0.0`. MAGE reuses the generated certificate across
+restarts as long as the covered addresses stay the same. The files under
+`web-tls` in your MAGE data directory contain private keys; don't share them.
+To use your own certificate, set `web_ui_tls_cert` and `web_ui_tls_key` to
+absolute PEM paths. For `mage serve`, use `--host` and `--port`, with optional
+`--tls-cert` and `--tls-key` to override the generated certificate.

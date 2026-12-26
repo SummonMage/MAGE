@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Sign in · MAGE</title>
+<link rel="stylesheet" href="/style.css">
+<link rel="stylesheet" href="/theme.css">
+</head>
+<body class="login">
+<main class="access-card">
+  <div class="brand">MAGE</div>
+  <h1>Sign in</h1>
+  <p>Open your MAGE workspace in this browser.</p>
+  <form id="login" method="post">
+    <label>Username <input name="username" required autocomplete="username" autocapitalize="none" autocorrect="off" spellcheck="false" maxlength="128"></label>
+    <label>Password <input name="password" type="password" required autocomplete="current-password" maxlength="1024"></label>
+    <label>Authenticator code (if enabled)
+      <input name="code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6">
+    </label>
+    <button>Sign in</button>
+    <p class="feedback" role="status"></p>
+  </form>
+</main>
+<script>
+const form = document.querySelector("form");
+const button = form.querySelector("button");
+const feedback = form.querySelector(".feedback");
+form.onsubmit = async (event) => {
+  event.preventDefault();
+  button.disabled = true;
+  feedback.textContent = "";
+  let delay = 0;
+  try {
+    const response = await fetch("/api/login", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(Object.fromEntries(new FormData(form))),
+    });
+    if (response.ok) return location.reload();
+    if (response.status === 429) {
+      delay = Number(response.headers.get("Retry-After")) || 60;
+      feedback.textContent = `Too many attempts. Try again in ${delay} seconds.`;
+    } else feedback.textContent = await response.text();
+  } catch (_) { feedback.textContent = "Could not reach MAGE."; }
+  finally { setTimeout(() => { button.disabled = false; }, delay * 1000); }
+};
+</script>
+</body>
+</html>
