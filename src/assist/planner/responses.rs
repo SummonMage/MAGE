@@ -115,14 +115,18 @@ pub(super) fn response(reply: &Value) -> Result<Value, String> {
     {
         return Err(INVALID.into());
     }
-    Ok(json!({
+    let mut chat = json!({
         "choices":[choice.ok_or(INVALID)?],
         "usage":{
             "prompt_tokens":usage["input_tokens"],
             "completion_tokens":usage["output_tokens"],
             "total_tokens":usage["total_tokens"]
         }
-    }))
+    });
+    if let Some(details) = usage.get("input_tokens_details") {
+        chat["usage"]["prompt_tokens_details"] = details.clone();
+    }
+    Ok(chat)
 }
 
 #[cfg(test)]

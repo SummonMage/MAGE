@@ -1,10 +1,12 @@
 //! Rates are never inferred from a model name, another profile or the workspace.
 
-use serde_json::Value;
+use super::Usage;
 use std::{collections::BTreeMap, ffi::OsString};
 
+#[derive(Clone, Copy)]
 pub(super) struct Estimate {
     input: f64,
+    cached_input: f64,
     output: f64,
     usd: f64,
 }
@@ -20,21 +22,27 @@ impl Estimate {
         };
         let invalid = || {
             format!(
-                "Set {name} to a JSON model map with nonnegative input and output rates in USD per million tokens."
+                "Set {name} to a JSON model map with nonnegative input, output and optional cached_input rates in USD per million tokens."
             )
         };
         let map: BTreeMap<String, BTreeMap<String, f64>> =
             serde_json::from_str(raw.to_str().ok_or_else(invalid)?).map_err(|_| invalid())?;
         let mut selected = None;
-        for (id, fields) in map {
-            let input = *fields.get("input").ok_or_else(invalid)?;
-            let output = *fields.get("output").ok_or_else(invalid)?;
-            if fields.len() != 2 || ![input, output].iter().all(|n| n.is_finite() && *n >= 0.0) {
+        for (id, mut fields) in map {
+            let input = fields.remove("input").ok_or_else(invalid)?;
+            let output = fields.remove("output").ok_or_else(invalid)?;
+            let cached_input = fields.remove("cached_input").unwrap_or(input);
+            if !fields.is_empty()
+                || ![input, cached_input, output]
+                    .iter()
+                    .all(|n| n.is_finite() && *n >= 0.0)
+            {
                 return Err(invalid());
             }
             if id == model {
                 selected = Some(Self {
                     input,
+                    cached_input,
                     output,
                     usd: 0.0,
                 });
@@ -43,13 +51,33 @@ impl Estimate {
         Ok(selected)
     }
 
-    pub(super) fn add(mut self, usage: &Value) -> Option<Self> {
-        let input = usage["prompt_tokens"].as_u64()?;
-        let output = usage["completion_tokens"].as_u64()?;
-        if input.checked_add(output)? != usage["total_tokens"].as_u64()? {
+    fn per_million(&self, input: u64, cached: u64, output: u64) -> Option<f64> {
+        let fresh = input.checked_sub(cached)?;
+        Some(
+            fresh as f64 * self.input
+                + cached as f64 * self.cached_input
+                + output as f64 * self.output,
+        )
+    }
+
+    // Round up once per request. Before dispatch, allow for either cache rate.
+    pub(super) fn nanos(&self, input: u64, cached: Option<u64>, output: u64) -> Option<u64> {
+        let cached = cached.unwrap_or(if self.cached_input > self.input {
+            input
+        } else {
+            0
+        });
+        let cost = (self.per_million(input, cached, output)? * 1000.0).ceil();
+        (cost < u64::MAX as f64).then_some(cost as u64)
+    }
+
+    pub(super) fn add(mut self, usage: &Usage) -> Option<Self> {
+        let input = usage.prompt_tokens?;
+        let output = usage.completion_tokens?;
+        if input.checked_add(output)? != usage.total_tokens? {
             return None;
         }
-        self.usd += (input as f64 * self.input + output as f64 * self.output) / 1_000_000.0;
+        self.usd += self.per_million(input, usage.cached(), output)? / 1_000_000.0;
         self.usd.is_finite().then_some(self)
     }
 
@@ -80,6 +108,7 @@ mod tests {
             r#"{"m":{"input":1}}"#,
             r#"{"m":[1,2]}"#,
             r#"{"m":{"input":-1,"output":2}}"#,
+            r#"{"m":{"input":1,"output":2,"cached_input":-1}}"#,
             r#"{"m":{"input":1,"output":2,"cached":0}}"#,
             "secret",
         ] {
@@ -106,9 +135,17 @@ mod tests {
             json!({"prompt_tokens":1,"completion_tokens":0}),
             json!({"prompt_tokens":1,"completion_tokens":0,"total_tokens":2}),
         ] {
-            assert!(estimate().add(&usage).is_none());
+            assert!(
+                estimate()
+                    .add(&serde_json::from_value(usage).unwrap())
+                    .is_none()
+            );
         }
-        let usage = json!({"prompt_tokens":1,"completion_tokens":0,"total_tokens":1});
+        let usage = serde_json::from_value(
+            json!({"prompt_tokens":1,"completion_tokens":0,"total_tokens":1,
+            "prompt_tokens_details":{"cached_tokens":1}}),
+        )
+        .unwrap();
         let total = estimate().add(&usage).unwrap();
         assert!(total.summary().contains("under USD"));
     }

@@ -8,7 +8,7 @@
 //! images). Both apply per task, regardless of endpoint. Provider tokenization,
 //! image processing and pricing vary; these are not billing guarantees.
 //! MAGE_ASSIST_PRICES (profile-scoped like MODEL) maps exact model names
-//! to JSON objects with input and output USD rates per million tokens.
+//! to JSON objects with input, output and optional cached_input USD rates per million tokens.
 
 use super::action::{self, Action, ValidatedBatch};
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -18,15 +18,21 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 
+mod budget;
+mod catalog;
 #[cfg(target_os = "linux")]
 pub(super) mod continuity;
+#[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+#[cfg_attr(target_os = "windows", path = "planner/windows_credentials.rs")]
+#[cfg_attr(target_os = "macos", path = "planner/macos_credentials.rs")]
+mod credentials;
 mod gemini;
 mod prices;
 mod responses;
 
 // The CLI is one invocation per process. Never mutate the environment after
 // threads start or let line requests replace the selected provider.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Selection {
     pub profile: Option<String>,
     pub model: Option<String>,
@@ -48,6 +54,12 @@ impl Selection {
     }
 
     fn settings(&self) -> Result<(String, String, Protocol), String> {
+        if ["KEY_FILE", "KEY", "API_KEY"]
+            .iter()
+            .any(|name| std::env::var_os(self.variable(name)).is_some())
+        {
+            return Err("Assist does not accept KEY_FILE, KEY or API_KEY. Use the private profile key or KEY_STORE.".into());
+        }
         if self.profile.as_ref().is_some_and(|id| {
             id.is_empty()
                 || id.len() > 32
@@ -211,6 +223,29 @@ pub enum Decision {
 pub enum Expectation {
     New(String),
     Focus(String),
+    Enabled(String, bool),
+}
+
+#[derive(Default, Deserialize)]
+struct Usage {
+    prompt_tokens: Option<u64>,
+    completion_tokens: Option<u64>,
+    total_tokens: Option<u64>,
+    prompt_tokens_details: Option<PromptDetails>,
+}
+
+#[derive(Deserialize)]
+struct PromptDetails {
+    cached_tokens: Option<u64>,
+}
+
+impl Usage {
+    fn cached(&self) -> u64 {
+        self.prompt_tokens_details
+            .as_ref()
+            .and_then(|d| d.cached_tokens)
+            .unwrap_or(0)
+    }
 }
 
 /// Run on a worker thread. One call owns one task and drops its history on return.
@@ -224,6 +259,8 @@ pub struct Planner {
     endpoint: Url,
     model: String,
     key: Option<String>,
+    system_store: Option<Selection>,
+    chatgpt: bool,
     history: Vec<Value>,
     deadline: Instant,
     turns: u8,
@@ -231,6 +268,7 @@ pub struct Planner {
     remaining: u32,
     aggregate: u64,
     estimate: Option<prices::Estimate>,
+    budget: Option<budget::Account>,
     preflight: bool,
     upload_left: u64,
     task: uuid::Uuid,
@@ -242,7 +280,10 @@ impl Planner {
     }
 
     pub(super) fn active(&self) -> bool {
-        self.upload_left > 0 && self.captures > 0 && self.text_active()
+        !super::cli::attachments_disabled()
+            && self.upload_left > 0
+            && self.captures > 0
+            && self.text_active()
     }
 
     pub(super) fn text_active(&self) -> bool {
@@ -251,6 +292,14 @@ impl Planner {
 
     pub(super) fn origin(&self) -> String {
         let origin = self.endpoint.origin().ascii_serialization();
+        if self.chatgpt {
+            return format!("{origin} (Responses, MAGE ChatGPT sign-in)");
+        }
+        let origin = if self.system_store.is_some() {
+            format!("{origin} (system credential store)")
+        } else {
+            origin
+        };
         match self.protocol {
             Protocol::Chat => origin,
             Protocol::Responses => format!("{origin} (Responses)"),
@@ -269,6 +318,7 @@ impl Planner {
         let prices = selection.variable("PRICES");
         planner.estimate =
             prices::Estimate::parse(&prices, std::env::var_os(&prices), &planner.model)?;
+        planner.budget = budget::Account::from_env(selection, planner.estimate)?;
         let total = "MAGE_ASSIST_MAX_TOTAL_TOKENS";
         if let Some(limit) = optional_limit(total, std::env::var_os(total), 1..=TOTAL_TOKENS)? {
             planner.aggregate = limit;
@@ -282,6 +332,35 @@ impl Planner {
             .as_ref()
             .map_or_else(|| "key".into(), |id| format!("key-{id}"));
         let path = crate::config::data_dir().join("assist").join(name);
+        if let Some(store) = std::env::var_os(selection.variable("KEY_STORE")) {
+            if !matches!(std::fs::symlink_metadata(&path), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+            {
+                return Err(
+                    "Select one Assist credential source: a private key file or KEY_STORE.".into(),
+                );
+            }
+            if store == "chatgpt" {
+                #[cfg(feature = "cloud")]
+                if protocol == Protocol::Responses
+                    && endpoint == format!("{}/responses", crate::chatgpt::API_BASE)
+                {
+                    // Resolve the token after approval and only at the bound URL.
+                    planner.chatgpt = true;
+                    return Ok(planner);
+                }
+                return Err("ChatGPT sign-in requires cloud support and the Responses protocol at https://api.openai.com/v1/responses.".into());
+            }
+            if store != "system" {
+                return Err("Expected KEY_STORE=system, chatgpt or no store setting.".into());
+            }
+            #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+            return Err("This platform does not support the Assist system key store.".into());
+            #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+            {
+                planner.system_store = Some(selection.clone());
+                return Ok(planner);
+            }
+        }
         let error = "Cannot read a private visual planner key.";
         if !path.is_absolute() {
             return Err(error.into());
@@ -297,7 +376,10 @@ impl Planner {
                 {
                     use std::os::unix::fs::MetadataExt;
                     // SAFETY: geteuid has no arguments or memory preconditions.
-                    if meta.mode() & 0o077 != 0 || meta.uid() != unsafe { libc::geteuid() } {
+                    if meta.mode() & 0o077 != 0
+                        || meta.nlink() != 1
+                        || meta.uid() != unsafe { libc::geteuid() }
+                    {
                         return Err(error.into());
                     }
                 }
@@ -317,8 +399,9 @@ impl Planner {
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::MetadataExt;
-                    if (opened.dev(), opened.ino(), opened.uid(), opened.mode())
-                        != (meta.dev(), meta.ino(), meta.uid(), meta.mode())
+                    if opened.nlink() != 1
+                        || (opened.dev(), opened.ino(), opened.uid(), opened.mode())
+                            != (meta.dev(), meta.ino(), meta.uid(), meta.mode())
                     {
                         return Err(error.into());
                     }
@@ -338,7 +421,17 @@ impl Planner {
                 {
                     return Err("Key file does not match this planner endpoint.".into());
                 }
-                planner.key = Some(key.to_owned());
+                // Resolve references only after checking file ownership and endpoint binding.
+                let key = if crate::secrets::is_reference(key) {
+                    crate::secrets::resolve(key)
+                } else {
+                    key.to_owned()
+                };
+                if key.is_empty() || key.len() > 8192 || !key.bytes().all(|c| c.is_ascii_graphic())
+                {
+                    return Err(error.into());
+                }
+                planner.key = Some(key);
             }
         }
         Ok(planner)
@@ -370,6 +463,8 @@ impl Planner {
             endpoint,
             model,
             key,
+            system_store: None,
+            chatgpt: false,
             history: vec![json!({"role":"system","content":SYSTEM})],
             deadline: Instant::now() + Duration::from_secs(90),
             turns: 6,
@@ -377,6 +472,7 @@ impl Planner {
             remaining,
             aggregate: TOTAL_TOKENS,
             estimate: None,
+            budget: None,
             preflight: false,
             upload_left: u64::MAX,
             task: uuid::Uuid::new_v4(),
@@ -402,6 +498,9 @@ impl Planner {
         if let Some(estimate) = &self.estimate {
             summary.push_str(&estimate.summary());
         }
+        if let Some(account) = &self.budget {
+            account.append_summary(summary);
+        }
     }
 
     pub(super) fn delivered(&mut self, count: usize) {
@@ -423,15 +522,20 @@ impl Planner {
     }
 
     fn account(&mut self, reply: &Value, cap: u32) -> Result<u64, String> {
-        let used = reply
-            .pointer("/usage/completion_tokens")
-            .and_then(Value::as_u64);
+        let estimate = self.estimate.take();
+        let Ok(usage) = Option::<Usage>::deserialize(&reply["usage"]) else {
+            self.aggregate = 0;
+            return Err(INVALID.into());
+        };
+        let usage = usage.unwrap_or_default();
+        let used = usage.completion_tokens;
         // Missing usage prevents further turns rather than allowing unlimited prompts.
-        let debit = reply
-            .pointer("/usage/total_tokens")
-            .and_then(Value::as_u64)
-            .unwrap_or(self.aggregate);
-        if used.is_some_and(|n| n > u64::from(cap) || n > debit)
+        let debit = usage.total_tokens.unwrap_or(self.aggregate);
+        // Cache reads are part of the prompt. They can lower the price, never the debit.
+        let prompt = usage.prompt_tokens.unwrap_or(usage.cached());
+        if usage.cached() > prompt
+            || prompt > debit
+            || used.is_some_and(|n| n > u64::from(cap) || n > debit - prompt)
             || debit == 0
             || debit > self.aggregate
         {
@@ -439,10 +543,27 @@ impl Planner {
             return Err(LIMIT.into());
         }
         self.aggregate -= debit;
+        self.estimate = estimate.and_then(|price| price.add(&usage));
         if let Some(used) = used {
             self.remaining += cap - used as u32;
         }
         Ok(used.unwrap_or(u64::from(cap)))
+    }
+
+    fn load_reviewed_key(&mut self) -> Result<(), String> {
+        #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+        if let Some(selection) = &self.system_store
+            && self.key.is_none()
+        {
+            super::check()?;
+            let key = credentials::lookup(&self.endpoint, selection)?;
+            super::check()?;
+            if key.is_empty() || key.len() > 8192 || !key.bytes().all(|b| b.is_ascii_graphic()) {
+                return Err("Invalid Assist system credential.".into());
+            }
+            self.key = Some(key);
+        }
+        Ok(())
     }
 
     fn turn(
@@ -451,6 +572,9 @@ impl Planner {
         image: Option<&RgbaImage>,
         automatic: bool,
     ) -> Result<Decision, String> {
+        if image.is_some() && super::cli::attachments_disabled() {
+            return Err("Planner attachments are disabled.".into());
+        }
         if super::cancelled()
             || Instant::now() >= self.deadline
             || self.turns == 0
@@ -463,6 +587,7 @@ impl Planner {
         if prompt.trim().is_empty() || prompt.len() > 8192 {
             return Err("Provide a short visual planning request.".into());
         }
+        self.load_reviewed_key()?;
         if let Some(key) = self.key.as_deref()
             && !key.is_empty()
             && prompt.contains(key)
@@ -496,7 +621,7 @@ impl Planner {
         if automatic {
             let schema = &mut body["tools"][0]["function"]["parameters"];
             schema["description"] = json!(
-                "Supply exactly one of expect_new or expect_focus with actions. If the effect is unknown, answer instead."
+                "Supply exactly one of expect_new, expect_focus, expect_enabled or expect_disabled with actions. If the effect is unknown, answer instead."
             );
             schema["properties"]["actions"]["maxItems"] = json!(1);
             schema["properties"]["expect_new"] = json!({
@@ -507,13 +632,22 @@ impl Planner {
                 "type":"string", "minLength":1, "maxLength":128,
                 "description":"Exact accessible name of an existing unfocused control that will receive focus."
             });
+            for (field, change) in [
+                ("expect_enabled", "disabled to enabled"),
+                ("expect_disabled", "enabled to disabled"),
+            ] {
+                schema["properties"][field] = json!({
+                    "type":"string", "minLength":1, "maxLength":128,
+                    "description":format!("Exact accessible name of an existing control that will change from {change}.")
+                });
+            }
         } else if image.is_none() {
             body.as_object_mut().unwrap().remove("tools");
             body.as_object_mut().unwrap().remove("parallel_tool_calls");
         }
         drop(messages);
         drop(content);
-        let input = if self.preflight {
+        let input = if self.preflight || self.budget.is_some() {
             estimate_input(&body, image)
         } else {
             0
@@ -543,6 +677,13 @@ impl Planner {
             self.captures -= 1;
         }
         // Reserve before dispatch. Never retry or refund an ambiguous failure.
+        let reservation = self
+            .budget
+            .as_ref()
+            .map(|account| account.reserve(input, cap))
+            .transpose()?;
+        let cap = reservation.as_ref().map_or(cap, |r| r.cap);
+        body["max_tokens"] = json!(cap);
         self.turns -= 1;
         self.remaining -= cap;
         // Never report a partial task price after an ambiguous dispatch.
@@ -564,12 +705,16 @@ impl Planner {
                 }
             }
         })?;
+        // Account for a billed response even when its proposed action is rejected.
+        if let (Some(account), Some(reservation)) = (&mut self.budget, reservation) {
+            account.settle(reservation, &reply["usage"])?;
+        }
         if super::cancelled() || Instant::now() >= self.deadline {
             return Err(LIMIT.into());
         }
         self.aggregate = before;
+        self.estimate = estimate;
         let completion = self.account(&reply, cap)?;
-        self.estimate = estimate.and_then(|price| price.add(&reply["usage"]));
         // Charge at least the input estimate plus the unrefunded completion.
         if self.preflight {
             self.aggregate = self.aggregate.min(before - input - completion);
@@ -611,14 +756,46 @@ impl Planner {
             Protocol::Responses => responses::request(&body)?,
             Protocol::Gemini => gemini::request(&body)?,
         };
+        let reply = self.exchange(self.endpoint.clone(), Some(body)).await?;
+        match self.protocol {
+            Protocol::Chat => Ok(reply),
+            Protocol::Responses => responses::response(&reply),
+            Protocol::Gemini => gemini::response(&reply),
+        }
+    }
+
+    async fn exchange(&self, url: Url, body: Option<Value>) -> Result<Value, String> {
         let client = crate::network::configure(Client::builder().no_proxy())
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
             .timeout(Duration::from_secs(30))
             .build()
             .map_err(|_| "Cannot initialize the visual planner.")?;
-        let mut request = client.post(self.endpoint.clone()).json(&body);
-        if let Some(key) = &self.key {
+        #[cfg(feature = "cloud")]
+        let token = if self.chatgpt {
+            let path = if body.is_some() {
+                "responses"
+            } else {
+                "models"
+            };
+            if url.as_str() != format!("{}/{path}", crate::chatgpt::API_BASE) {
+                return Err("Refusing a different ChatGPT destination.".into());
+            }
+            Some(
+                crate::chatgpt::access_token()
+                    .await
+                    .map_err(|_| "Sign in to ChatGPT in MAGE before using this Assist profile.")?,
+            )
+        } else {
+            None
+        };
+        #[cfg(not(feature = "cloud"))]
+        let token: Option<String> = None;
+        let mut request = match body {
+            Some(body) => client.post(url).json(&body),
+            None => client.get(url),
+        };
+        if let Some(key) = token.as_ref().or(self.key.as_ref()) {
             request = match self.protocol {
                 Protocol::Chat | Protocol::Responses => request.bearer_auth(key),
                 Protocol::Gemini => {
@@ -647,11 +824,14 @@ impl Planner {
             bytes.extend_from_slice(&chunk);
         }
         let reply: Value = serde_json::from_slice(&bytes).map_err(|_| INVALID)?;
-        match self.protocol {
-            Protocol::Chat => Ok(reply),
-            Protocol::Responses => responses::response(&reply),
-            Protocol::Gemini => gemini::response(&reply),
+        if token
+            .as_ref()
+            .or(self.key.as_ref())
+            .is_some_and(|key| key.is_empty() || reply.to_string().contains(key))
+        {
+            return Err(INVALID.into());
         }
+        Ok(reply)
     }
 }
 
@@ -663,6 +843,10 @@ struct Arguments {
     expect_new: Option<String>,
     #[serde(default, deserialize_with = "expected_name")]
     expect_focus: Option<String>,
+    #[serde(default, deserialize_with = "expected_name")]
+    expect_enabled: Option<String>,
+    #[serde(default, deserialize_with = "expected_name")]
+    expect_disabled: Option<String>,
 }
 
 fn expected_name<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
@@ -671,6 +855,19 @@ fn expected_name<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String
         return Err(serde::de::Error::custom(INVALID));
     }
     Ok(Some(name))
+}
+
+#[cfg(feature = "assist-ocr")]
+pub(super) fn local_proposal(arguments: &str) -> Result<Decision, String> {
+    // Reuse the strict action/expectation parser. No role, history, destination,
+    // command string or secondary tool can be supplied by a local graph.
+    decode(&json!({"choices":[{
+        "finish_reason":"tool_calls",
+        "message":{"role":"assistant","tool_calls":[{
+            "id":"local","type":"function",
+            "function":{"name":"propose_actions","arguments":arguments}
+        }]}
+    }]}))
 }
 
 fn decode(reply: &Value) -> Result<Decision, String> {
@@ -702,12 +899,20 @@ fn decode(reply: &Value) -> Result<Decision, String> {
             let args: Arguments =
                 serde_json::from_str(call["function"]["arguments"].as_str().ok_or(INVALID)?)
                     .map_err(|_| INVALID)?;
-            let expected = match (args.expect_new, args.expect_focus) {
-                (Some(_), Some(_)) => return Err(INVALID.into()),
-                (Some(name), None) => Some(Expectation::New(name)),
-                (None, Some(name)) => Some(Expectation::Focus(name)),
-                (None, None) => None,
-            };
+            let mut effects = [
+                args.expect_new.map(Expectation::New),
+                args.expect_focus.map(Expectation::Focus),
+                args.expect_enabled
+                    .map(|name| Expectation::Enabled(name, true)),
+                args.expect_disabled
+                    .map(|name| Expectation::Enabled(name, false)),
+            ]
+            .into_iter()
+            .flatten();
+            let expected = effects.next();
+            if effects.next().is_some() {
+                return Err(INVALID.into());
+            }
             ValidatedBatch::new(args.actions)
                 .map(|batch| Decision::Actions(batch, expected))
                 .map_err(|_| INVALID.into())
@@ -875,6 +1080,23 @@ mod tests {
     }
 
     #[test]
+    fn inconsistent_usage_exhausts_the_task_without_refunding_tokens() {
+        for usage in [
+            json!({"prompt_tokens":7, "completion_tokens":2, "total_tokens":8}),
+            json!({"prompt_tokens":u64::MAX, "completion_tokens":1, "total_tokens":8}),
+            json!({"prompt_tokens":7, "total_tokens":9, "prompt_tokens_details":{"cached_tokens":8}}),
+            json!({"total_tokens":9, "prompt_tokens_details":{"cached_tokens":-1}}),
+            json!({"prompt_tokens":"7", "completion_tokens":2, "total_tokens":9}),
+        ] {
+            let mut p = Planner::new("http://localhost", "model".into(), None, 10).unwrap();
+            let before = p.remaining;
+            assert!(p.account(&json!({"usage":usage}), 3).is_err());
+            assert_eq!(p.remaining, before);
+            assert_eq!(p.aggregate, 0);
+        }
+    }
+
+    #[test]
     fn history_clips_utf8_after_scrubbing_and_omits_media() {
         let clipped = history_text(&"界".repeat(HISTORY_BYTES_PER_ENTRY));
         assert!(clipped.len() <= HISTORY_BYTES_PER_ENTRY);
@@ -952,7 +1174,8 @@ mod tests {
                 "/v1beta/models/vision:generateContent",
                 json!({
                     "candidates":[{"finishReason":"STOP","content":{"role":"model","parts":[{"text":"green"}]}}],
-                    "usageMetadata":{"promptTokenCount":7,"candidatesTokenCount":2,"totalTokenCount":9}
+                    "usageMetadata":{"promptTokenCount":7,"cachedContentTokenCount":4,
+                        "candidatesTokenCount":2,"totalTokenCount":9}
                 }),
             ),
             (
@@ -961,7 +1184,8 @@ mod tests {
                 json!({
                     "status":"completed","output":[{"type":"message","role":"assistant","status":"completed",
                     "content":[{"type":"output_text","text":"green"}]}],
-                    "usage":{"input_tokens":7,"output_tokens":2,"total_tokens":9}
+                    "usage":{"input_tokens":7,"input_tokens_details":{"cached_tokens":4},
+                        "output_tokens":2,"total_tokens":9}
                 }),
             ),
         ] {
@@ -1019,16 +1243,16 @@ mod tests {
             p.protocol = protocol;
             p.estimate = prices::Estimate::parse(
                 "PRICES",
-                Some(r#"{"vision":{"input":1,"output":4}}"#.into()),
+                Some(r#"{"vision":{"input":1,"cached_input":0.25,"output":4}}"#.into()),
                 "vision",
             )
             .unwrap();
             assert!(
-                matches!(p.observe("colour?", &RgbaImage::new(2, 2)), Ok(Decision::Answer(text)) if text=="green (estimated task cost: USD 0.000015)")
+                matches!(p.observe("colour?", &RgbaImage::new(2, 2)), Ok(Decision::Answer(text)) if text=="green (estimated task cost: USD 0.000012)")
             );
             assert_eq!(
                 p.follow_up("again?").unwrap(),
-                "Planner answer (unverified): green (estimated task cost: USD 0.000030)"
+                "Planner answer (unverified): green (estimated task cost: USD 0.000024)"
             );
             assert_eq!(p.history.last().unwrap()["content"], "green");
             assert_eq!(p.aggregate, TOTAL_TOKENS - 18);

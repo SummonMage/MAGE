@@ -180,6 +180,9 @@ pub(super) fn response(reply: &Value) -> Result<Value, String> {
         if let Some(prompt) = count("promptTokenCount")? {
             chat["usage"]["prompt_tokens"] = json!(prompt);
         }
+        if let Some(cached) = count("cachedContentTokenCount")? {
+            chat["usage"]["prompt_tokens_details"]["cached_tokens"] = json!(cached);
+        }
         let thoughts = count("thoughtsTokenCount")?.unwrap_or(0);
         if let Some(output) = count("candidatesTokenCount")? {
             let used = output.checked_add(thoughts).ok_or(INVALID)?;

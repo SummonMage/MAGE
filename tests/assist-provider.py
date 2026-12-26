@@ -28,38 +28,103 @@ def other(*args):
     return subprocess.run([binary, 'assist', *args], timeout=5, capture_output=True)
 
 
-def exercise(protocol, route):
+profiles = {
+    'lab': ('chat', '/v1/chat/completions', 'base'),
+    'bench': ('responses', '/v1/responses', 'alternate'),
+    'sky': ('gemini', '/v1/models/mock:generateContent', 'mock'),
+}
+
+
+def exercise(profile, override=None, *, probe=False):
+    protocol, route, default = profiles[profile]
+    model = override or default
     requests = []
+    headers = []
+    catalogs = []
+    mode = 'success'
+    pending = threading.Event()
+    disconnected = threading.Event()
 
     class Mock(http.server.BaseHTTPRequestHandler):
-        def do_POST(self):
-            assert self.path == route
-            requests.append(json.loads(self.rfile.read(int(self.headers['Content-Length']))))
-            answer = 'reply' + str(len(requests))
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            catalogs.append((self.path, self.headers.get('authorization'),
+                             self.headers.get('x-goog-api-key')))
+            assert not self.headers.get('content-length') and not self.headers.get('transfer-encoding')
             if protocol == 'gemini':
-                content = dict(role='model', parts=[dict(text=answer)])
-                reply = dict(candidates=[dict(finishReason='STOP', content=content)],
-                             usageMetadata=dict(promptTokenCount=46, candidatesTokenCount=4, totalTokenCount=50))
-            elif protocol == 'responses':
-                message = dict(type='message', role='assistant', content=[dict(type='output_text', text=answer)])
-                reply = dict(status='completed', output=[message], usage=dict(input_tokens=46, output_tokens=4, total_tokens=50))
+                reply = {'models': [{'name': 'models/catalog-model'}]}
             else:
-                choice = dict(finish_reason='stop', message=dict(role='assistant', content=answer))
-                reply = dict(choices=[choice], usage=dict(prompt_tokens=46, completion_tokens=4, total_tokens=50))
+                reply = {'data': [{'id': 'catalog-model'}]}
             self.send_response(200)
             self.send_header('Content-Type', 'application/json')
             self.end_headers()
             self.wfile.write(json.dumps(reply).encode())
 
+        def do_POST(self):
+            headers.append((self.path, self.headers.get('Authorization'), self.headers.get('x-goog-api-key')))
+            requests.append(json.loads(self.rfile.read(int(self.headers['Content-Length']))))
+            if mode == 'stall':
+                # Do not send a response. Stop must close the transport itself.
+                self.connection.settimeout(8)
+                pending.set()
+                if not self.connection.recv(1):
+                    disconnected.set()
+                return
+            answer = 'reply' + str(len(requests)) if mode == 'success' else 'PRIVATE-ERROR'
+            cached = {2: 20, 3: 40}.get(len(requests), 0)
+            if protocol == 'gemini':
+                content = dict(role='model', parts=[dict(text=answer)])
+                reply = dict(candidates=[dict(finishReason='STOP', content=content)],
+                             usageMetadata=dict(promptTokenCount=46, cachedContentTokenCount=cached,
+                                                candidatesTokenCount=4, totalTokenCount=50))
+                if mode == 'native':
+                    reply['promptFeedback'] = dict(blockReason='SAFETY')
+            elif protocol == 'responses':
+                message = dict(type='message', role='assistant', content=[dict(type='output_text', text=answer)])
+                usage = dict(input_tokens=46, input_tokens_details=dict(cached_tokens=cached),
+                             output_tokens=4, total_tokens=50)
+                reply = dict(status='completed', output=[message], usage=usage)
+                if mode == 'native':
+                    reply.update(status='failed', error=dict(message='PRIVATE-ERROR'))
+            else:
+                choice = dict(finish_reason='stop', message=dict(role='assistant', content=answer))
+                usage = dict(prompt_tokens=46, prompt_tokens_details=dict(cached_tokens=cached),
+                             completion_tokens=4, total_tokens=50)
+                reply = dict(choices=[choice], usage=usage)
+                if mode == 'native':
+                    choice['finish_reason'] = 'content_filter'
+            self.send_response(429 if mode == 'http' else 200)
+            self.send_header('Content-Type', 'application/json')
+            self.end_headers()
+            self.wfile.write(b'{"PRIVATE-ERROR":' if mode == 'malformed' else json.dumps(reply).encode())
+
     server = http.server.HTTPServer(('127.0.0.1', 0), Mock)
     os.environ.update(MAGE_ASSIST_ENDPOINT='http://127.0.0.1:1/never', MAGE_ASSIST_MODEL='wrong',
-                      MAGE_ASSIST_LAB_MODEL='wrong', MAGE_ASSIST_LAB_PROTOCOL=protocol,
-                      MAGE_ASSIST_LAB_PRICES='{"mock":{"input":1,"output":1}}',
-                      MAGE_ASSIST_LAB_ENDPOINT=f'http://127.0.0.1:{server.server_port}{route}')
+                      MAGE_ASSIST_PROTOCOL='chat')
+    root = Path(os.environ['MAGE_DATA_DIR'])/'assist'
+    assert root.resolve().is_relative_to(Path.cwd())
+    root.mkdir(mode=0o700, exist_ok=True)
+    for name, (kind, path, configured) in profiles.items():
+        prefix = f'MAGE_ASSIST_{name.upper()}_'
+        endpoint = f'http://127.0.0.1:{server.server_port}{path}'
+        os.environ[prefix+'ENDPOINT'] = endpoint
+        os.environ[prefix+'PROTOCOL'] = kind
+        os.environ[prefix+'MODEL'] = configured
+        os.environ[prefix+'PRICES'] = json.dumps({
+            m: dict(input=1, cached_input=0.25, output=1) for m in (configured, 'mock')
+        })
+        with (root/f'key-{name}').open('x') as key:
+            key.write(f'{endpoint}\nprivate-{name}\n')
+    args = ['--provider', profile]
+    if override:
+        args += ['--model', override]
     pid, fd = pty.fork()
     if pid == 0:
-        os.execv(binary, [binary, 'assist', '--provider', 'lab', '--model', 'mock', '--json', '--control', '--lines'])
-    threading.Thread(target=server.serve_forever, daemon=True).start()
+        os.execv(binary, [binary, 'assist', *args, '--json', '--control', '--lines'])
+    worker = threading.Thread(target=server.serve_forever, daemon=True)
+    worker.start()
 
     def send(text):
         os.write(fd, (text + '\n').encode())
@@ -70,18 +135,45 @@ def exercise(protocol, route):
         while not (match := re.search(pattern, data)):
             assert select.select([fd], [], [], max(0, until-time.monotonic()))[0], data[-800:]
             data += os.read(fd, 8192)
+        assert b'PRIVATE-ERROR' not in data and b'private-' not in data, data[-800:]
         return match[0]
 
     def challenge():
         return expect(b"Type 'yes [0-9a-f]+' to approve").split(b"'")[1].decode()
 
+    def refused():
+        error = json.loads(expect(rb'\{[^\r\n]*"request_failed"[^\r\n]*\}'))
+        assert error == dict(type='error', code='request_failed', exit_code=1,
+                             message='Request failed or declined.'), error
+
+    def check_routing(count):
+        assert len(requests) == count
+        if protocol == 'gemini':
+            expected = (route, None, f'private-{profile}')
+            assert route.endswith(f'/{model}:generateContent')
+        else:
+            expected = (route, f'Bearer private-{profile}', None)
+            assert all(r['model'] == model for r in requests)
+        assert headers == [expected] * count, headers
+
     try:
+        send('provider models')
+        approval = challenge()
+        assert not catalogs and not requests
+        send(approval)
+        expect(rb'catalog-model')
+        auth = (None, f'private-{profile}') if protocol == 'gemini' else (f'Bearer private-{profile}', None)
+        assert catalogs == [('/v1/models', *auth)], catalogs
         send('ask first-question')
         first = challenge()
         assert not requests and other('displays').returncode == 1
         assert other('--complete', 'dis').returncode == 0
         send(first)
         expect(rb'reply1.*USD 0\.000050')
+        check_routing(1)
+        if probe:
+            print('PASS: switched to', profile, model, 'override' if override else 'configured')
+            return
         for phrase in phrases:
             send('dry run ' + phrase)
             expect(b'Dry run only:')
@@ -90,7 +182,7 @@ def exercise(protocol, route):
         second = challenge()
         assert first != second
         send(second)
-        expect(rb'reply2.*USD 0\.000100')
+        expect(rb'reply2.*USD 0\.000085')
         assert all(t in str(requests[1]) for t in ('first-question', 'reply1', 'second-question'))
         send('help')
         expect(b'displays')
@@ -99,7 +191,7 @@ def exercise(protocol, route):
         assert other('--dry-run', 'scroll down').returncode == 0
         send('serve text lab')
         send(challenge())
-        sock = Path(os.environ['MAGE_DATA_DIR'])/'assist/text-lab.sock'
+        sock = root/'text-lab.sock'
         # bind(2) creates the name before the owner finishes setting its mode.
         # Never connect just because the name exists.
         deadline = time.monotonic() + 4
@@ -112,7 +204,7 @@ def exercise(protocol, route):
         assert len(requests) == 2
         send(token)
         answer = peer.communicate(timeout=8)[0]
-        assert peer.returncode == 0 and b'reply3' in answer and b'USD 0.000150' in answer, answer
+        assert peer.returncode == 0 and b'reply3' in answer and b'USD 0.000105' in answer, answer
         assert 'third-question' in str(requests[2]) and 'reply1' in str(requests[2])
         for request in requests[1:]:
             assert 'iVBORw0KGgo' not in str(request) and 'tools' not in request
@@ -123,12 +215,45 @@ def exercise(protocol, route):
         assert victim.wait(timeout=5) != 0 and not sock.exists() and len(requests) == 3
         assert other('displays').returncode == 0
         print('PASS:', protocol, '444 local previews, three priced turns, text-only continuation and Stop')
+
+        send('ask declined-question')
+        challenge()
+        send('no')
+        refused()
+        check_routing(3)
+        for mode in ('native', 'malformed', 'http', 'stall'):
+            before = len(requests)
+            send('ask rejected-question')
+            send(challenge())
+            if mode == 'stall':
+                assert pending.wait(5) and other('stop').returncode == 0
+                assert disconnected.wait(5), 'Stop did not close the pending connection'
+            refused()
+            send('follow text stale-question')
+            refused()
+            check_routing(before + 1)
+        mode = 'success'
+        send('ask recovered-question')
+        send(challenge())
+        expect(rb'reply8.*USD 0\.000050')
+        check_routing(8)
+        assert 'recovered-question' in str(requests[-1]) and 'rejected-question' not in str(requests[-1])
+        print('PASS:', protocol, 'decline, native rejection, malformed JSON, HTTP 429, in-flight Stop and recovery')
     finally:
         os.close(fd)
         os.waitpid(pid, 0)
         server.shutdown()
+        worker.join()
         server.server_close()
+        for name in profiles:
+            (root/f'key-{name}').unlink()
 
 
-for name, path in [('chat', '/v1'), ('responses', '/v1/responses'), ('gemini', '/v1/models/mock:generateContent')]:
-    exercise(name, path)
+exercise('lab', 'mock')
+exercise('bench')
+exercise('sky')
+# Selection is per invocation. Return to earlier profiles both with and
+# without an override, checking the endpoint, model and credential on wire.
+exercise('lab', probe=True)
+exercise('bench', 'mock', probe=True)
+exercise('lab', 'mock', probe=True)
