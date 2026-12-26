@@ -11,6 +11,8 @@ pub struct State {
     pub window_width: Option<f32>,
     pub window_height: Option<f32>,
     pub window_maximized: bool,
+    /// Preferred width of the conversation sidebar in logical pixels.
+    pub sidebar_width: Option<f32>,
     /// Last chosen reasoning effort.
     pub effort: Option<Effort>,
     /// Sandbox shell commands (Settings → Sandbox); `None` means the default (on).
@@ -138,8 +140,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn state_updates_preserve_terminal_layout() {
+    fn state_updates_preserve_pane_layout() {
         let layout = serde_json::json!({
+            "sidebar_width": 410.,
             "terminal_height": 160.,
             "terminal_dock": "right",
             "terminal_width": 300.,

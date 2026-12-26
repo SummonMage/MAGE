@@ -43,6 +43,24 @@ pub(super) struct Running {
 }
 
 impl Running {
+    pub(super) fn model_status(&self, session: &Session, model: Option<&str>) -> String {
+        let model = model
+            .map(|m| m.split_once('/').map_or(m, |(_, name)| name))
+            .unwrap_or("the model");
+        match session.entries.last() {
+            Some(Entry::Thinking { done: false, .. }) => "Thinking".to_owned(),
+            Some(Entry::Tool {
+                state: crate::session::ToolState::Pending | crate::session::ToolState::Queued,
+                ..
+            }) => "Preparing tools".to_owned(),
+            Some(Entry::Text { .. }) if self.last_event.elapsed() < Duration::from_secs(2) => {
+                "Writing".to_owned()
+            }
+            Some(Entry::Text { .. }) => format!("{model} is working"),
+            _ => format!("Waiting for {model}"),
+        }
+    }
+
     fn observe(&mut self, event: &AgentEvent) {
         self.last_event = Instant::now();
         self.failed |= matches!(event, AgentEvent::Error(_));
@@ -316,6 +334,8 @@ pub struct MageView {
     pub(super) assist: Option<super::assist::Bar>,
     #[cfg(feature = "assist")]
     pub(super) assist_recording: bool,
+    #[cfg(all(feature = "assist", feature = "local-voice"))]
+    pub(super) assist_wake: super::assist::Wake,
     #[cfg(feature = "assist")]
     _assist_monitor: Option<gpui::Task<()>>,
     /// The transcript, virtualized: only entries on screen are laid out.
@@ -330,6 +350,8 @@ pub struct MageView {
     pub(super) recent: Option<(String, Vec<crate::session::SessionSummary>)>,
     /// Where the sidebar is scrolled to.
     pub(super) sidebar_scroll: ScrollHandle,
+    pub(super) sidebar_width: Option<f32>,
+    pub(super) sidebar_drag: Option<super::render::SidebarDrag>,
     pub(super) tab_scroll: ScrollHandle,
     pub(super) follow: bool,
     pub(super) running: Option<Running>,
@@ -372,6 +394,8 @@ pub struct MageView {
     /// The web UI server, while it runs.
     #[cfg(feature = "web-ui")]
     pub(super) web: Option<crate::web::Server>,
+    #[cfg(feature = "web-ui")]
+    web_activity_task: Option<gpui::Task<()>>,
     pub(super) esc_armed: Option<Instant>,
     /// A /compact in progress: when it began, and how to stop it.
     pub(super) compacting: Option<(Instant, tokio::task::AbortHandle)>,
@@ -451,6 +475,7 @@ pub struct MageView {
     pub(super) settings_target: Option<String>,
     /// The Settings page, while it's open.
     pub(super) settings_page: Option<super::settings_page::Page>,
+    pub(super) settings_only: bool,
     /// Images to send with the next message.
     pub(super) attachments: Vec<agent::Attachment>,
     recent_models: Vec<String>,
@@ -470,17 +495,28 @@ pub struct MageView {
     _subscription: Subscription,
 }
 
+pub(super) struct Launch {
+    pub ws: Workspace,
+    pub selection: Selection,
+    pub prompt: Option<String>,
+    pub session_id: Option<String>,
+    pub overrides: ModelChoice,
+    pub settings_only: bool,
+}
+
 impl MageView {
-    pub fn new(
-        ws: Workspace,
-        mut selection: Selection,
-        prompt: Option<String>,
-        session_id: Option<String>,
-        overrides: ModelChoice,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        crate::store::get().remember_directory(&ws.cwd);
+    pub(super) fn new(launch: Launch, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let Launch {
+            ws,
+            mut selection,
+            prompt,
+            session_id,
+            overrides,
+            settings_only,
+        } = launch;
+        if !settings_only {
+            crate::store::get().remember_directory(&ws.cwd);
+        }
         let pick = PLACEHOLDERS[(std::process::id() as usize) % PLACEHOLDERS.len()];
         let input = cx.new(|cx| TextInput::new(true, format!("Ask anything… \"{pick}\""), cx));
         let subscription = cx.subscribe_in(&input, window, Self::on_input_event);
@@ -543,14 +579,18 @@ impl MageView {
             assist: None,
             #[cfg(feature = "assist")]
             assist_recording: false,
+            #[cfg(all(feature = "assist", feature = "local-voice"))]
+            assist_wake: Default::default(),
             #[cfg(feature = "assist")]
-            _assist_monitor: Self::monitor_assist(cx),
+            _assist_monitor: Self::monitor_assist(settings_only, window, cx),
             transcript_for: (String::new(), 0),
             transcript: Default::default(),
             tool_page: None,
             team_tick: false,
             recent: None,
             sidebar_scroll: ScrollHandle::new(),
+            sidebar_width: crate::state::State::load().sidebar_width,
+            sidebar_drag: None,
             tab_scroll: ScrollHandle::new(),
             scroll: new_transcript(),
             follow: true,
@@ -596,6 +636,8 @@ impl MageView {
             players: Default::default(),
             #[cfg(feature = "web-ui")]
             web: None,
+            #[cfg(feature = "web-ui")]
+            web_activity_task: None,
             shell_context: Vec::new(),
             #[cfg(feature = "schedule")]
             loops: HashMap::new(),
@@ -630,6 +672,7 @@ impl MageView {
             attachments: Vec::new(),
             settings_target: None,
             settings_page: None,
+            settings_only,
             recent_models,
             discovering: false,
             window_title: String::new(),
@@ -644,6 +687,9 @@ impl MageView {
             _subscription: subscription,
         };
         view.discover_models(cx);
+        if settings_only {
+            return view;
+        }
         #[cfg(feature = "self-update")]
         view.check_for_update(cx);
         view.refresh_git(cx);
@@ -1660,6 +1706,11 @@ impl MageView {
 
         // Events belong to the tab that started the turn, even after switching away.
         let tab = self.tab_id;
+        #[cfg(feature = "web-ui")]
+        if self.web.is_some() {
+            self.save_tab(tab);
+            self.publish_web_activity();
+        }
         cx.spawn(async move |this, cx| {
             while let Some(request) = approval_requests.recv().await {
                 if this
@@ -1686,6 +1737,8 @@ impl MageView {
                     }
                     // Saved as it streams, so a crash loses at most this batch.
                     view.save_tab(tab);
+                    #[cfg(feature = "web-ui")]
+                    view.publish_web_activity();
                     cx.notify();
                 });
                 if alive.is_err() {
@@ -2029,6 +2082,7 @@ impl MageView {
         }
         if !on {
             if let Some(server) = self.web.take() {
+                self.web_activity_task = None;
                 server.stop();
             }
             self.show_toast("The web UI is off.", false, cx);
@@ -2037,12 +2091,23 @@ impl MageView {
         if self.web.is_some() {
             return;
         }
-        let port = self.ws.config.web_ui_port.unwrap_or(7420);
-        let options = crate::web::Options {
-            project: self.ws.root.clone(),
-            addr: std::net::SocketAddr::from(([127, 0, 0, 1], port)),
-            model: None,
-            tls: None,
+        let options = match crate::web::DesktopListener::load().and_then(|listener| {
+            Ok(crate::web::Options {
+                project: self.ws.root.clone(),
+                addr: listener.address(self.ws.config.web_ui_port),
+                model: None,
+                tls: listener.tls()?,
+            })
+        }) {
+            Ok(options) => options,
+            Err(error) => {
+                self.show_toast(
+                    format!("Couldn't configure the web UI: {error:#}"),
+                    true,
+                    cx,
+                );
+                return;
+            }
         };
         let task = crate::runtime::spawn(crate::web::start(options));
         cx.spawn(async move |this, cx| {
@@ -2050,14 +2115,22 @@ impl MageView {
             let _ = this.update(cx, |view, cx| match started {
                 Ok(server) => {
                     if announce {
-                        cx.write_to_clipboard(ClipboardItem::new_string(server.url.clone()));
-                        view.show_toast(
-                            format!("The web UI is on; its link is copied: {}", server.url),
-                            false,
-                            cx,
-                        );
+                        cx.write_to_clipboard(ClipboardItem::new_string(server.url()));
+                        view.show_toast("The web UI is on; its link is copied.", false, cx);
                     }
                     view.web = Some(server);
+                    view.publish_web_activity();
+                    view.web_activity_task = Some(cx.spawn(async move |this, cx| {
+                        loop {
+                            cx.background_executor().timer(Duration::from_secs(1)).await;
+                            if this
+                                .update(cx, |view, _| view.publish_web_activity())
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                    }));
                 }
                 Err(error) => {
                     view.show_toast(format!("Couldn't start the web UI: {error:#}"), true, cx)
@@ -2067,17 +2140,55 @@ impl MageView {
         .detach();
     }
 
+    #[cfg(feature = "web-ui")]
+    fn publish_web_activity(&self) {
+        let Some(server) = &self.web else { return };
+        let mut activity = std::collections::HashMap::new();
+        let mut record = |tab, session: &Session, running: &Running, model: Option<&str>| {
+            let total = running.started.elapsed().as_secs();
+            let (label, elapsed) = if self.approvals.contains_key(&tab) {
+                ("Waiting for approval in MAGE".to_string(), total)
+            } else if let Some(since) = running.compacting {
+                (
+                    "Compacting the conversation".to_string(),
+                    since.elapsed().as_secs(),
+                )
+            } else if running.failed {
+                ("Wrapping up".to_string(), total)
+            } else if let Some((_, title, started)) = running.active_tool(session) {
+                let title: String = title.chars().take(60).collect();
+                (format!("Running {title}"), started.elapsed().as_secs())
+            } else {
+                (running.model_status(session, model), total)
+            };
+            activity.insert(
+                session.id.clone(),
+                crate::web::DesktopActivity { label, elapsed },
+            );
+        };
+        if let Some(running) = &self.running {
+            record(
+                self.tab_id,
+                &self.session,
+                running,
+                self.selection.model.as_deref(),
+            );
+        }
+        for (&id, tab) in &self.background {
+            if let Some(running) = &tab.running {
+                record(id, &tab.session, running, tab.model_choice.model.as_deref());
+            }
+        }
+        server.set_desktop_activity(activity);
+    }
+
     /// `/web`: copies the web UI's link, starting it first when it's off.
     #[cfg(feature = "web-ui")]
     fn web_command(&mut self, cx: &mut Context<Self>) {
         match &self.web {
             Some(server) => {
-                cx.write_to_clipboard(ClipboardItem::new_string(server.url.clone()));
-                self.show_toast(
-                    format!("Copied the web UI's link: {}", server.url),
-                    false,
-                    cx,
-                );
+                cx.write_to_clipboard(ClipboardItem::new_string(server.url()));
+                self.show_toast("Copied the web UI's link.", false, cx);
             }
             None => self.set_web_ui(true, true, cx),
         }
@@ -2806,6 +2917,11 @@ impl MageView {
     }
 
     pub(super) fn set_model(&mut self, model: String, cx: &mut Context<Self>) {
+        if self.settings_only {
+            self.selection.model = Some(model);
+            cx.notify();
+            return;
+        }
         self.recent_models.retain(|m| m != &model);
         self.recent_models.insert(0, model.clone());
         self.recent_models.truncate(8);
@@ -3453,6 +3569,9 @@ impl MageView {
 impl MageView {
     /// Remembers the window's size for the next launch, once resizing settles.
     fn on_window_resized(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings_only {
+            return;
+        }
         let (bounds, maximized) = match window.window_bounds() {
             gpui::WindowBounds::Windowed(b) => (b, false),
             gpui::WindowBounds::Maximized(b) | gpui::WindowBounds::Fullscreen(b) => (b, true),

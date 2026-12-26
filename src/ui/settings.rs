@@ -609,7 +609,43 @@ impl MageView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.settings_only && matches!(key, "model" | "agent" | "effort") {
+            match crate::config::set_user_top_value(key, value.into()) {
+                Ok(_) => {
+                    match key {
+                        "model" => {
+                            self.ws.config.model = Some(value.to_owned());
+                            self.selection.model = Some(value.to_owned());
+                        }
+                        "agent" => {
+                            self.ws.config.agent = Some(value.to_owned());
+                            if let Some(agent) = crate::tools::Agent::parse(value) {
+                                self.selection.agent = agent;
+                            }
+                        }
+                        "effort" => {
+                            self.ws.config.effort = Some(value.to_owned());
+                            if let Some(effort) = crate::providers::Effort::parse(value) {
+                                self.selection.effort = effort;
+                            }
+                        }
+                        _ => unreachable!(),
+                    }
+                    self.show_toast("Saved for new turns.", false, cx);
+                }
+                Err(error) => self.show_toast(format!("Couldn't save: {error:#}"), true, cx),
+            }
+            return;
+        }
         match key {
+            #[cfg(all(feature = "assist", feature = "local-voice"))]
+            "assist_wake_word" => {
+                match crate::config::set_user_value("desktop", "wake_word", (value == "on").into())
+                {
+                    Ok(_) => cx.notify(),
+                    Err(error) => self.show_toast(format!("Couldn't save: {error:#}"), true, cx),
+                }
+            }
             #[cfg(feature = "assist")]
             "assist_ui_language" | "assist_language" => {
                 if !assist_language_choices(None)

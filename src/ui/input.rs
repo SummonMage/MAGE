@@ -12,6 +12,7 @@ use gpui::{
     Pixels, Point, Render, ScrollWheelEvent, ShapedLine, SharedString, Style, Styled, TextRun,
     UTF16Selection, UnderlineStyle, Window, actions, div, fill, point, px, size,
 };
+use std::collections::VecDeque;
 use std::ops::Range;
 use std::time::Duration;
 
@@ -82,6 +83,7 @@ actions!(
     input,
     [
         Backspace,
+        UndoText,
         Delete,
         DeleteWordLeft,
         DeleteWordRight,
@@ -128,6 +130,7 @@ fn key_bindings() -> impl Iterator<Item = KeyBinding> {
     let ctx = Some("TextInput");
     let bindings = [
         KeyBinding::new("backspace", Backspace, ctx),
+        KeyBinding::new("ctrl-z", UndoText, ctx),
         KeyBinding::new("shift-backspace", Backspace, ctx),
         KeyBinding::new("delete", Delete, ctx),
         KeyBinding::new("ctrl-backspace", DeleteWordLeft, ctx),
@@ -168,9 +171,11 @@ fn key_bindings() -> impl Iterator<Item = KeyBinding> {
         KeyBinding::new("secondary-a", SelectAll, ctx),
         KeyBinding::new("secondary-shift-a", SelectAll, ctx),
         KeyBinding::new("secondary-v", Paste, ctx),
+        KeyBinding::new("ctrl-p", Paste, ctx),
+        KeyBinding::new("ctrl-x", Cut, ctx),
+        KeyBinding::new("ctrl-c", Copy, ctx),
         KeyBinding::new("ctrl-shift-v", Paste, ctx),
         KeyBinding::new("shift-insert", Paste, ctx),
-        // Ctrl-X starts a workspace shortcut. Ctrl-C copies or clears the prompt.
         KeyBinding::new("ctrl-shift-x", Cut, ctx),
         KeyBinding::new("ctrl-shift-c", Copy, ctx),
         KeyBinding::new("shift-delete", Cut, ctx),
@@ -188,6 +193,7 @@ fn key_bindings() -> impl Iterator<Item = KeyBinding> {
         KeyBinding::new("ctrl-a", Home, ctx),
         KeyBinding::new("cmd-c", Copy, ctx),
         KeyBinding::new("cmd-x", Cut, ctx),
+        KeyBinding::new("cmd-z", UndoText, ctx),
         KeyBinding::new("cmd-backspace", DeleteToStart, ctx),
         KeyBinding::new("cmd-left", Home, ctx),
         KeyBinding::new("cmd-right", End, ctx),
@@ -279,11 +285,13 @@ pub struct TextInput {
     /// Draw every character as a bullet (API keys).
     masked: bool,
     content: String,
+    history: EditHistory,
     selected_range: Range<usize>,
     selection_reversed: bool,
     marked_range: Option<Range<usize>>,
     /// The rows as last drawn: (offset in the drawn text, shaped text).
     last_rows: Vec<(usize, ShapedLine)>,
+    at_wrap_end: bool,
     last_bounds: Option<Bounds<Pixels>>,
     last_line_height: Pixels,
     is_selecting: bool,
@@ -297,6 +305,56 @@ pub struct TextInput {
     caret_shown: bool,
     /// The caret's next blink is scheduled.
     blink_pending: bool,
+}
+
+struct Snapshot {
+    text: String,
+    selection: Range<usize>,
+    reversed: bool,
+}
+
+#[derive(Default)]
+struct EditHistory {
+    edits: VecDeque<Snapshot>,
+    typing_at: Option<usize>,
+    bytes: usize,
+}
+
+impl EditHistory {
+    fn record(
+        &mut self,
+        text: &str,
+        selection: Range<usize>,
+        reversed: bool,
+        typing: Option<usize>,
+    ) {
+        let previous = std::mem::replace(&mut self.typing_at, typing);
+        if typing.is_some() && selection.is_empty() && previous == Some(selection.start) {
+            return;
+        }
+        // Bound the memory retained after large pastes as well as the number of edits.
+        const LIMIT: usize = 4 * 1024 * 1024;
+        if text.len() > LIMIT {
+            *self = Self::default();
+            return;
+        }
+        while self.edits.len() >= 100 || self.bytes + text.len() > LIMIT {
+            self.bytes -= self.edits.pop_front().unwrap().text.len();
+        }
+        self.bytes += text.len();
+        self.edits.push_back(Snapshot {
+            text: text.to_owned(),
+            selection,
+            reversed,
+        });
+    }
+
+    fn undo(&mut self) -> Option<Snapshot> {
+        self.typing_at = None;
+        let before = self.edits.pop_back()?;
+        self.bytes -= before.text.len();
+        Some(before)
+    }
 }
 
 impl EventEmitter<InputEvent> for TextInput {}
@@ -313,10 +371,12 @@ impl TextInput {
             multiline,
             masked: false,
             content: String::new(),
+            history: EditHistory::default(),
             selected_range: 0..0,
             selection_reversed: false,
             marked_range: None,
             last_rows: Vec::new(),
+            at_wrap_end: false,
             last_bounds: None,
             last_line_height: px(20.),
             is_selecting: false,
@@ -333,6 +393,7 @@ impl TextInput {
     }
 
     pub fn set_text(&mut self, text: impl Into<String>, cx: &mut Context<Self>) {
+        self.history = EditHistory::default();
         self.content = text.into();
         if !self.multiline {
             self.content = self.content.replace('\n', " ");
@@ -343,6 +404,9 @@ impl TextInput {
     }
 
     pub fn set_masked(&mut self, masked: bool, cx: &mut Context<Self>) {
+        if masked {
+            self.history = EditHistory::default();
+        }
         self.masked = masked;
         cx.notify();
     }
@@ -481,16 +545,18 @@ impl TextInput {
     }
 
     fn up(&mut self, _: &Up, _: &mut Window, cx: &mut Context<Self>) {
-        if let Some(at) = self.vertical_target(false) {
+        if let Some((at, at_wrap_end)) = self.vertical_target(false) {
             self.move_to(at, cx);
+            self.at_wrap_end = at_wrap_end;
         } else {
             cx.emit(InputEvent::Up);
         }
     }
 
     fn down(&mut self, _: &Down, _: &mut Window, cx: &mut Context<Self>) {
-        if let Some(at) = self.vertical_target(true) {
+        if let Some((at, at_wrap_end)) = self.vertical_target(true) {
             self.move_to(at, cx);
+            self.at_wrap_end = at_wrap_end;
         } else {
             cx.emit(InputEvent::Down);
         }
@@ -498,29 +564,30 @@ impl TextInput {
 
     // Shift at the edge selects to the end of the field instead of browsing history.
     fn select_up(&mut self, _: &SelectUp, _: &mut Window, cx: &mut Context<Self>) {
-        self.select_to(self.vertical_target(false).unwrap_or(0), cx);
+        self.select_to(self.vertical_target(false).map_or(0, |(at, _)| at), cx);
     }
 
     fn select_down(&mut self, _: &SelectDown, _: &mut Window, cx: &mut Context<Self>) {
-        self.select_to(self.vertical_target(true).unwrap_or(self.content.len()), cx);
+        self.select_to(
+            self.vertical_target(true)
+                .map_or(self.content.len(), |(at, _)| at),
+            cx,
+        );
     }
 
     /// The offset on the adjacent visual row nearest to the current horizontal position.
-    fn vertical_target(&self, down: bool) -> Option<usize> {
+    fn vertical_target(&self, down: bool) -> Option<(usize, bool)> {
         if !self.multiline {
             return None;
         }
         let cursor = self.display_offset(self.cursor_offset());
-        let row = self
-            .last_rows
-            .iter()
-            .rposition(|(start, _)| *start <= cursor)?;
+        let row = caret_row(&self.last_rows, cursor, self.at_wrap_end)?;
         let target_row = if down { row + 1 } else { row.checked_sub(1)? };
         let (target, line) = self.last_rows.get(target_row)?;
         let (start, current) = &self.last_rows[row];
         let x = current.x_for_index(cursor - start);
         let index = line.closest_index_for_x(x).min(line.len());
-        Some(self.content_offset(target + index))
+        Some((self.content_offset(target + index), index == line.len()))
     }
 
     fn select_left(&mut self, _: &SelectLeft, _: &mut Window, cx: &mut Context<Self>) {
@@ -548,19 +615,33 @@ impl TextInput {
     }
 
     fn home(&mut self, _: &Home, _: &mut Window, cx: &mut Context<Self>) {
-        self.move_to(line_start(&self.content, self.cursor_offset()), cx);
+        self.move_to(self.row_bounds().start, cx);
     }
 
     fn end(&mut self, _: &End, _: &mut Window, cx: &mut Context<Self>) {
-        self.move_to(line_end(&self.content, self.cursor_offset()), cx);
+        self.move_to(self.row_bounds().end, cx);
+        self.at_wrap_end = true;
+        self.last_caret = None;
+    }
+
+    fn row_bounds(&self) -> Range<usize> {
+        let cursor = self.cursor_offset();
+        let display = self.display_offset(cursor);
+        let Some(row) = caret_row(&self.last_rows, display, self.at_wrap_end) else {
+            return line_start(&self.content, cursor)..line_end(&self.content, cursor);
+        };
+        let (start, line) = &self.last_rows[row];
+        self.content_offset(*start)..self.content_offset(*start + line.len())
     }
 
     fn select_home(&mut self, _: &SelectHome, _: &mut Window, cx: &mut Context<Self>) {
-        self.select_to(line_start(&self.content, self.cursor_offset()), cx);
+        self.select_to(self.row_bounds().start, cx);
     }
 
     fn select_end(&mut self, _: &SelectEnd, _: &mut Window, cx: &mut Context<Self>) {
-        self.select_to(line_end(&self.content, self.cursor_offset()), cx);
+        self.select_to(self.row_bounds().end, cx);
+        self.at_wrap_end = true;
+        self.last_caret = None;
     }
 
     fn paragraph_start(&mut self, _: &ParagraphStart, _: &mut Window, cx: &mut Context<Self>) {
@@ -697,7 +778,9 @@ impl TextInput {
     }
 
     fn replace_selection(&mut self, text: &str, _window: &mut Window, cx: &mut Context<Self>) {
+        self.history.typing_at = None;
         self.replace(None, text, None, cx);
+        self.history.typing_at = None;
     }
 
     fn on_mouse_down(
@@ -762,6 +845,8 @@ impl TextInput {
     }
 
     fn move_to(&mut self, offset: usize, cx: &mut Context<Self>) {
+        self.history.typing_at = None;
+        self.at_wrap_end = false;
         self.selected_range = offset..offset;
         self.selection_reversed = false;
         cx.notify();
@@ -814,6 +899,8 @@ impl TextInput {
     }
 
     fn select_to(&mut self, offset: usize, cx: &mut Context<Self>) {
+        self.history.typing_at = None;
+        self.at_wrap_end = false;
         (self.selected_range, self.selection_reversed) =
             extend_selection(&self.selected_range, self.selection_reversed, offset);
         cx.notify();
@@ -869,6 +956,18 @@ impl TextInput {
         self.offset_from_utf16(range.start)..self.offset_from_utf16(range.end)
     }
 
+    fn undo_text(&mut self, _: &UndoText, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(before) = self.history.undo() {
+            self.content = before.text;
+            self.selected_range = before.selection;
+            self.selection_reversed = before.reversed;
+            self.marked_range = None;
+            self.at_wrap_end = false;
+            cx.emit(InputEvent::Changed);
+            cx.notify();
+        }
+    }
+
     fn replace(
         &mut self,
         range_utf16: Option<Range<usize>>,
@@ -887,6 +986,20 @@ impl TextInput {
             .map(|r| self.range_from_utf16(r))
             .or(self.marked_range.clone())
             .unwrap_or(self.selected_range.clone());
+        // Only the first update of an IME composition starts an undo step.
+        if !self.masked && self.marked_range.is_none() && self.content[range.clone()] != new_text {
+            let typing = (marked.is_none()
+                && range == self.selected_range
+                && new_text != "\n"
+                && new_text.chars().count() == 1)
+                .then_some(range.start + new_text.len());
+            self.history.record(
+                &self.content,
+                self.selected_range.clone(),
+                self.selection_reversed,
+                typing,
+            );
+        }
         self.content = format!(
             "{}{}{}",
             &self.content[..range.start],
@@ -1009,6 +1122,17 @@ struct TextElement {
     input: Entity<TextInput>,
     /// Draw the caret (false in the half of its blink that hides it).
     caret_shown: bool,
+}
+
+fn caret_row(rows: &[(usize, ShapedLine)], cursor: usize, at_wrap_end: bool) -> Option<usize> {
+    let row = rows.iter().rposition(|(start, _)| *start <= cursor)?;
+    if at_wrap_end && row > 0 && rows[row].0 == cursor {
+        let (start, previous) = &rows[row - 1];
+        if start + previous.len() == cursor {
+            return Some(row - 1);
+        }
+    }
+    Some(row)
 }
 
 struct PrepaintState {
@@ -1167,7 +1291,7 @@ impl Element for TextElement {
         let caret_row = if empty {
             None
         } else {
-            lines.iter().rposition(|(start, _)| *start <= cursor_offset)
+            caret_row(&lines, cursor_offset, self.input.read(cx).at_wrap_end)
         }
         .unwrap_or(0);
         let scroll = self.input.update(cx, |input, _| {
@@ -1342,6 +1466,7 @@ impl Render for TextInput {
             .cursor(CursorStyle::IBeam)
             .text_color(theme::text())
             .on_action(cx.listener(Self::backspace))
+            .on_action(cx.listener(Self::undo_text))
             .on_action(cx.listener(Self::delete))
             .on_action(cx.listener(Self::delete_word_left))
             .on_action(cx.listener(Self::delete_word_right))
@@ -1416,6 +1541,7 @@ mod tests {
         #[cfg(target_os = "macos")]
         {
             check("cmd-a", &SelectAll);
+            check("cmd-z", &UndoText);
             check("ctrl-a", &Home);
             check("cmd-shift-left", &SelectHome);
             check("cmd-shift-down", &SelectDocumentEnd);
@@ -1433,8 +1559,36 @@ mod tests {
         check("shift-down", &SelectDown);
         check("ctrl-shift-home", &SelectDocumentStart);
         check("ctrl-shift-end", &SelectDocumentEnd);
-        assert!(bindings("ctrl-x", "TextInput").is_empty());
-        assert!(bindings("ctrl-c", "TextInput").is_empty());
+        check("shift-home", &SelectHome);
+        check("shift-end", &SelectEnd);
+        check("ctrl-z", &UndoText);
+        check("ctrl-x", &Cut);
+        check("ctrl-c", &Copy);
+        check("ctrl-p", &Paste);
+    }
+
+    #[test]
+    fn undo_groups_typing_and_restores_the_selection_before_a_replacement() {
+        let mut history = EditHistory::default();
+        history.record("", 0..0, false, Some(2));
+        history.record("é", 2..2, false, Some(3));
+        history.record("éa", 0..2, true, Some(1));
+        history.record("ba", 1..1, false, Some(2));
+        let before = history.undo().unwrap();
+        assert_eq!(before.text, "éa");
+        assert_eq!(before.selection, 0..2);
+        assert!(before.reversed);
+        assert_eq!(history.undo().unwrap().text, "");
+        assert!(history.undo().is_none());
+        assert_eq!(history.bytes, 0);
+    }
+
+    #[test]
+    fn undo_does_not_cross_an_edit_too_large_to_retain() {
+        let mut history = EditHistory::default();
+        history.record("", 0..0, false, None);
+        history.record(&"x".repeat(4 * 1024 * 1024 + 1), 0..1, false, None);
+        assert!(history.undo().is_none());
     }
 
     #[test]

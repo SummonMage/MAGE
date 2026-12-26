@@ -24,6 +24,8 @@ enum Control {
     List(Vec<PickerItem>),
     /// Opens or runs something; the label says what.
     Button(&'static str),
+    #[cfg(feature = "web-ui")]
+    Input(Entity<TextInput>),
     /// Nothing to change: a fact (a shortcut's keys).
     Info(&'static str),
     #[cfg(feature = "visualizer")]
@@ -85,6 +87,10 @@ pub struct Page {
     /// The list that's open, if any.
     pub(super) open: Option<&'static str>,
     search: Entity<TextInput>,
+    #[cfg(feature = "web-ui")]
+    web_address: Entity<TextInput>,
+    #[cfg(feature = "web-ui")]
+    web_port: Entity<TextInput>,
     scroll: ScrollHandle,
 }
 
@@ -141,10 +147,31 @@ impl MageView {
         let search = cx.new(|cx| TextInput::new(false, "Search settings", cx));
         cx.observe(&search, |_, _, cx| cx.notify()).detach();
         window.focus(&search.read(cx).focus_handle(cx));
+        #[cfg(feature = "web-ui")]
+        let (web_address, web_port) = {
+            let address = crate::web::DesktopListener::load()
+                .unwrap_or_default()
+                .address(self.ws.config.web_ui_port);
+            let address_input = cx.new(|cx| {
+                let mut input = TextInput::new(false, "127.0.0.1", cx);
+                input.set_text(address.ip().to_string(), cx);
+                input
+            });
+            let port_input = cx.new(|cx| {
+                let mut input = TextInput::new(false, "7420", cx);
+                input.set_text(address.port().to_string(), cx);
+                input
+            });
+            (address_input, port_input)
+        };
         self.settings_page = Some(Page {
             section: "Agent",
             open: None,
             search,
+            #[cfg(feature = "web-ui")]
+            web_address,
+            #[cfg(feature = "web-ui")]
+            web_port,
             scroll: ScrollHandle::new(),
         });
         cx.notify();
@@ -173,6 +200,14 @@ impl MageView {
     fn settings_button(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
         match key {
             "providers" => self.show_settings_section("Providers", window, cx),
+            #[cfg(feature = "web-ui")]
+            "web_listener_save" => self.save_web_listener(cx),
+            #[cfg(feature = "web-ui")]
+            "web_access" => {
+                if let Some(server) = &self.web {
+                    cx.open_url(&server.url());
+                }
+            }
             #[cfg(feature = "kanban")]
             "kanban_server_url" => self.connect_kanban_server(cx),
             // These only say what happened, so the page stays.
@@ -201,6 +236,34 @@ impl MageView {
             _ => {
                 self.close_settings_page(window, cx);
                 self.run_command(key, "", window, cx);
+            }
+        }
+    }
+
+    #[cfg(feature = "web-ui")]
+    fn save_web_listener(&mut self, cx: &mut Context<Self>) {
+        let Some(page) = &self.settings_page else {
+            return;
+        };
+        let result = crate::web::parse_desktop_address(
+            page.web_address.read(cx).text(),
+            page.web_port.read(cx).text(),
+        )
+        .and_then(|address| {
+            crate::config::set_user_top_values([
+                ("web_ui_host", Some(address.ip().to_string().into())),
+                ("web_ui_port", Some(i64::from(address.port()).into())),
+            ])
+        });
+        match result {
+            Ok(_) if self.web.is_some() => self.show_toast(
+                "Web listener saved. Turn Web UI off and back on to apply.",
+                false,
+                cx,
+            ),
+            Ok(_) => self.show_toast("Web listener saved.", false, cx),
+            Err(error) => {
+                self.show_toast(format!("Could not save web listener: {error}"), true, cx)
             }
         }
     }
@@ -369,21 +432,29 @@ impl MageView {
             Row {
                 key: "model",
                 section: "Agent",
-                title: "Model",
-                help: "The model this tab uses. Connect more providers in Providers; ctrl-x m switches from the prompt.",
+                title: if self.settings_only { "Default model" } else { "Model" },
+                help: if self.settings_only {
+                    "The model for new turns. Connect providers or sign in to ChatGPT in Providers. MAGE_MODEL overrides this setting."
+                } else {
+                    "The model this tab uses. Connect more providers in Providers; ctrl-x m switches from the prompt."
+                },
                 control: Control::List(choices("model")),
             },
             Row {
                 key: "agent",
                 section: "Agent",
-                title: "Agent",
-                help: "Build has every tool; Plan only reads, to investigate and plan. Tab switches from the prompt.",
+                title: if self.settings_only { "Default agent" } else { "Agent" },
+                help: if self.settings_only {
+                    "Build can propose changes. Plan only reads, to investigate and plan."
+                } else {
+                    "Build has every tool; Plan only reads, to investigate and plan. Tab switches from the prompt."
+                },
                 control: Control::Choices(choices("agent")),
             },
             Row {
                 key: "effort",
                 section: "Agent",
-                title: "Reasoning effort",
+                title: if self.settings_only { "Default reasoning effort" } else { "Reasoning effort" },
                 help: "How hard the model thinks before it answers. More effort is slower and costs more.",
                 control: Control::Choices(choices("effort")),
             },
@@ -518,6 +589,16 @@ impl MageView {
         });
         #[cfg(feature = "assist")]
         let assist = super::assist::labels();
+        #[cfg(all(feature = "assist", feature = "local-voice"))]
+        rows.push(Row {
+            key: "assist_wake_word",
+            section: "Assist",
+            title: "Listen for “Hey MAGE”",
+            help: "Use the microphone in the background for local wake detection while Desktop Assist is enabled. Downloads Moonshine on first use.",
+            control: Control::Switch(
+                crate::assist::user_config().is_some_and(|c| c.desktop.wake_word),
+            ),
+        });
         #[cfg(feature = "assist")]
         rows.extend([
             Row {
@@ -668,9 +749,45 @@ impl MageView {
             key: "web_ui",
             section: "Access",
             title: "Web UI",
-            help: "Serves mage in a browser on this machine while the window is open. /web copies its link.",
+            help: "Serves MAGE in a browser while the window is open. /web copies its link.",
             control: Control::Switch(self.web.is_some()),
         });
+        #[cfg(feature = "web-ui")]
+        if let Some(page) = &self.settings_page {
+            rows.extend([
+                Row {
+                    key: "web_ui_host",
+                    section: "Access",
+                    title: "Bind address",
+                    help: "Use 127.0.0.1 for this device only or 0.0.0.0 for all IPv4 interfaces. Network access uses HTTPS.",
+                    control: Control::Input(page.web_address.clone()),
+                },
+                Row {
+                    key: "web_ui_port",
+                    section: "Access",
+                    title: "Port",
+                    help: "Choose a port from 1 to 65535. The default is 7420.",
+                    control: Control::Input(page.web_port.clone()),
+                },
+                Row {
+                    key: "web_listener_save",
+                    section: "Access",
+                    title: "Web listener",
+                    help: "Save both fields. If Web UI is already on, turn it off and back on to apply.",
+                    control: Control::Button("Save"),
+                },
+            ]);
+        }
+        #[cfg(feature = "web-ui")]
+        if self.web.is_some() {
+            rows.push(Row {
+                key: "web_access",
+                section: "Access",
+                title: "Web login and two-factor authentication",
+                help: "Open the web UI, then choose Settings to manage the username, password, and authenticator.",
+                control: Control::Button("Open"),
+            });
+        }
         rows
     }
 
@@ -893,8 +1010,12 @@ impl MageView {
                 div()
                     .id("settings-frame")
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .w((size.width * 0.9).min(px(1100.)))
-                    .h(size.height * 0.88)
+                    .when(self.settings_only, |frame| frame.size_full())
+                    .when(!self.settings_only, |frame| {
+                        frame
+                            .w((size.width * 0.9).min(px(1100.)))
+                            .h(size.height * 0.88)
+                    })
                     .bg(theme::raised())
                     .border_1()
                     .border_color(theme::border())
@@ -925,6 +1046,11 @@ impl MageView {
     }
 
     pub(super) fn close_settings_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings_only {
+            window.remove_window();
+            cx.quit();
+            return;
+        }
         self.settings_page = None;
         self.providers = None;
         self.focus_prompt(window, cx);
@@ -1069,6 +1195,16 @@ impl MageView {
                 .on_click(
                     cx.listener(move |this, _, window, cx| this.settings_button(key, window, cx)),
                 )
+                .into_any_element(),
+            #[cfg(feature = "web-ui")]
+            Control::Input(input) => div()
+                .w(px(150.))
+                .flex_none()
+                .px(px(8.))
+                .bg(theme::prompt_bg())
+                .border_1()
+                .border_color(theme::border())
+                .child(input.clone())
                 .into_any_element(),
             Control::Text(input, label) => div()
                 .flex_none()

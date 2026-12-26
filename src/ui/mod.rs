@@ -24,7 +24,7 @@ mod settings_page;
 mod stats;
 #[cfg(feature = "terminal")]
 mod terminal;
-mod theme;
+pub(crate) mod theme;
 mod titlebar;
 mod tool_calls;
 mod undo;
@@ -178,10 +178,34 @@ fn bind_keys(cx: &mut App) {
     picker::bind_keys(cx);
     providers::bind_keys(cx);
     let ws = Some("Workspace");
+    let workspace_chord = Some("Workspace && !Prompt");
+    macro_rules! workspace_chords {
+        ($($key:literal => $action:expr),* $(,)?) => {
+            cx.bind_keys([$(
+                KeyBinding::new(concat!("ctrl-x ", $key), $action, workspace_chord),
+                KeyBinding::new(concat!("ctrl-shift-x ", $key), $action, ws),
+            )*]);
+        };
+    }
+    workspace_chords! {
+        "u" => Undo, "r" => Redo, "d" => ShowDiff, "m" => ModelPicker,
+        "e" => EffortPicker, "a" => AgentPicker, "l" => SessionPicker,
+        "k" => SkillPicker, "h" => Help, "n" => NewSession, "t" => NewTab,
+        "w" => CloseTab, "1" => SelectTab1, "2" => SelectTab2, "3" => SelectTab3,
+        "4" => SelectTab4, "5" => SelectTab5, "6" => SelectTab6, "7" => SelectTab7,
+        "8" => SelectTab8, "9" => SelectTab9, "b" => ToggleSidebar,
+        "y" => CopyLast, "q" => Quit, "o" => OpenEditor, "s" => StashPrompt,
+    }
+    #[cfg(feature = "voice")]
+    workspace_chords! { "v" => Listen }
+    #[cfg(feature = "visualizer")]
+    workspace_chords! { "g" => ToggleVisualizer }
+    #[cfg(feature = "terminal")]
+    workspace_chords! { "`" => ToggleTerminal }
     #[cfg(feature = "assist")]
     if *assist::ENABLED {
+        workspace_chords! { "j" => assist::ToggleAssist }
         cx.bind_keys([
-            KeyBinding::new("ctrl-x j", assist::ToggleAssist, ws),
             KeyBinding::new("ctrl-x j", assist::ToggleAssist, Some("AssistBar")),
             KeyBinding::new("escape", Interrupt, Some("AssistBar")),
             KeyBinding::new("escape", Interrupt, Some("AssistReview")),
@@ -198,43 +222,13 @@ fn bind_keys(cx: &mut App) {
     let prompt = Some("Prompt");
     cx.bind_keys([
         KeyBinding::new("ctrl-,", OpenSettings, ws),
-        KeyBinding::new("ctrl-x u", Undo, ws),
-        KeyBinding::new("ctrl-x r", Redo, ws),
-        KeyBinding::new("ctrl-x d", ShowDiff, ws),
-        KeyBinding::new("ctrl-x m", ModelPicker, ws),
-        KeyBinding::new("ctrl-x e", EffortPicker, ws),
-        KeyBinding::new("ctrl-x a", AgentPicker, ws),
-        KeyBinding::new("ctrl-x l", SessionPicker, ws),
-        KeyBinding::new("ctrl-x k", SkillPicker, ws),
-        KeyBinding::new("ctrl-x h", Help, ws),
-        KeyBinding::new("ctrl-x n", NewSession, ws),
-        KeyBinding::new("ctrl-x t", NewTab, ws),
-        KeyBinding::new("ctrl-x w", CloseTab, ws),
         KeyBinding::new("ctrl-tab", NextTab, ws),
         KeyBinding::new("ctrl-shift-tab", PrevTab, ws),
-        KeyBinding::new("ctrl-x 1", SelectTab1, ws),
-        KeyBinding::new("ctrl-x 2", SelectTab2, ws),
-        KeyBinding::new("ctrl-x 3", SelectTab3, ws),
-        KeyBinding::new("ctrl-x 4", SelectTab4, ws),
-        KeyBinding::new("ctrl-x 5", SelectTab5, ws),
-        KeyBinding::new("ctrl-x 6", SelectTab6, ws),
-        KeyBinding::new("ctrl-x 7", SelectTab7, ws),
-        KeyBinding::new("ctrl-x 8", SelectTab8, ws),
-        KeyBinding::new("ctrl-x 9", SelectTab9, ws),
         KeyBinding::new("alt-1", OpenRecent1, ws),
         KeyBinding::new("alt-2", OpenRecent2, ws),
         KeyBinding::new("alt-3", OpenRecent3, ws),
         KeyBinding::new("alt-4", OpenRecent4, ws),
         KeyBinding::new("alt-5", OpenRecent5, ws),
-        KeyBinding::new("ctrl-x b", ToggleSidebar, ws),
-        #[cfg(feature = "visualizer")]
-        KeyBinding::new("ctrl-x g", ToggleVisualizer, ws),
-        KeyBinding::new("ctrl-x y", CopyLast, ws),
-        #[cfg(feature = "voice")]
-        KeyBinding::new("ctrl-x v", Listen, ws),
-        KeyBinding::new("ctrl-x q", Quit, ws),
-        KeyBinding::new("ctrl-x o", OpenEditor, ws),
-        KeyBinding::new("ctrl-x s", StashPrompt, ws),
         #[cfg(feature = "terminal")]
         KeyBinding::new("ctrl-`", ToggleTerminal, ws),
         #[cfg(feature = "terminal")]
@@ -242,8 +236,6 @@ fn bind_keys(cx: &mut App) {
         // The same key with shift held, as the hint at the bottom shows it.
         #[cfg(feature = "terminal")]
         KeyBinding::new("ctrl-~", ToggleTerminal, ws),
-        #[cfg(feature = "terminal")]
-        KeyBinding::new("ctrl-x `", ToggleTerminal, ws),
         KeyBinding::new("ctrl-t", CycleEffort, ws),
         KeyBinding::new("f2", CycleRecentModel, ws),
         KeyBinding::new("shift-tab", CycleAgent, ws),
@@ -378,6 +370,28 @@ pub fn run(
     session: Option<String>,
     overrides: crate::session::ModelChoice,
 ) {
+    run_window(workspace, selection, prompt, session, overrides, None);
+}
+
+pub fn run_settings(workspace: Workspace, selection: Selection, title: &'static str) {
+    run_window(
+        workspace,
+        selection,
+        None,
+        None,
+        Default::default(),
+        Some(title),
+    );
+}
+
+fn run_window(
+    workspace: Workspace,
+    selection: Selection,
+    prompt: Option<String>,
+    session: Option<String>,
+    overrides: crate::session::ModelChoice,
+    settings_title: Option<&'static str>,
+) {
     // Start the async runtime before the window, on its own threads.
     crate::runtime::get();
     theme::init_palette(workspace.config.theme.as_deref());
@@ -385,12 +399,14 @@ pub fn run(
         theme::init_font(cx);
         bind_keys(cx);
         #[cfg(all(feature = "assist", target_os = "linux"))]
-        if *assist::ENABLED {
+        if settings_title.is_none() && *assist::ENABLED {
             crate::assist::tray::start();
         }
         cx.on_action(|_: &Quit, cx| cx.quit());
 
-        let title = format!("mage — {}", workspace.short_cwd());
+        let title = settings_title
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("mage — {}", workspace.short_cwd()));
         // Wide and not too tall, like a terminal: a share of the screen, within limits.
         let screen = cx
             .primary_display()
@@ -401,7 +417,11 @@ pub fn run(
             (screen.height * 0.6).clamp(OPEN_HEIGHT, px(900.)),
         );
         // The size the window had last time, kept within the screen.
-        let remembered = crate::state::State::load();
+        let remembered = if settings_title.is_some() {
+            crate::state::State::default()
+        } else {
+            crate::state::State::load()
+        };
         let window_size = match (remembered.window_width, remembered.window_height) {
             (Some(w), Some(h)) => size(
                 px(w).clamp(MIN_WIDTH, screen.width.max(MIN_WIDTH)),
@@ -423,26 +443,53 @@ pub fn run(
                     // mage draws its own title bar (ui/titlebar.rs).
                     titlebar: Some(TitlebarOptions {
                         title: Some(title.into()),
-                        appears_transparent: true,
+                        appears_transparent: settings_title.is_none(),
                         traffic_light_position: Some(gpui::point(px(12.), px(12.))),
                     }),
-                    window_decorations: Some(gpui::WindowDecorations::Client),
-                    app_id: Some("mage".into()),
+                    window_decorations: Some(if settings_title.is_some() {
+                        gpui::WindowDecorations::Server
+                    } else {
+                        gpui::WindowDecorations::Client
+                    }),
+                    app_id: Some(
+                        if settings_title == Some("Arcana Settings") {
+                            "arcana"
+                        } else {
+                            "mage"
+                        }
+                        .into(),
+                    ),
                     ..Default::default()
                 },
                 move |window, cx| {
                     cx.new(|cx| {
                         view::MageView::new(
-                            workspace, selection, prompt, session, overrides, window, cx,
+                            view::Launch {
+                                ws: workspace,
+                                selection,
+                                prompt,
+                                session_id: session,
+                                overrides,
+                                settings_only: settings_title.is_some(),
+                            },
+                            window,
+                            cx,
                         )
                     })
                 },
             )
             .expect("could not open the window");
         let _ = window.update(cx, |view, window, cx| {
-            view.focus_prompt(window, cx);
+            if settings_title.is_some() {
+                view.open_settings_page(window, cx);
+            } else {
+                view.focus_prompt(window, cx);
+            }
             #[cfg(all(feature = "assist", target_os = "linux"))]
-            if *assist::ENABLED && std::env::var("MAGE_ASSIST_SHOW").as_deref() == Ok("1") {
+            if settings_title.is_none()
+                && *assist::ENABLED
+                && std::env::var("MAGE_ASSIST_SHOW").as_deref() == Ok("1")
+            {
                 let mut requests = crate::assist::show::listen();
                 cx.spawn_in(window, async move |this, cx| {
                     while let Some(request) = requests.recv().await {
@@ -481,7 +528,9 @@ pub fn run(
         // However mage quits: save every tab, remember which were open, and wait
         // for the database writes to land.
         cx.on_app_quit(move |cx| {
-            view.update(cx, view::MageView::before_quit);
+            if settings_title.is_none() {
+                view.update(cx, view::MageView::before_quit);
+            }
             #[cfg(feature = "browser")]
             crate::browser::shut_down();
             for error in crate::store::get().flush() {

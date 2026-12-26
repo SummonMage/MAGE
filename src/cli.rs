@@ -18,6 +18,13 @@ enum Mode {
         common: Common,
         prompt: Option<String>,
     },
+    Settings {
+        common: Common,
+        arcana: bool,
+    },
+    Selection {
+        common: Common,
+    },
     Run {
         common: Common,
         prompt_args: Vec<String>,
@@ -185,6 +192,8 @@ fn build_cli(mode: Arc<Mutex<Option<Mode>>>) -> flag_rs::Command {
     };
 
     let gui_mode = mode.clone();
+    let settings_mode = mode.clone();
+    let selection_mode = mode.clone();
     let run_mode = mode.clone();
     let models_mode = mode.clone();
     let providers_mode = mode.clone();
@@ -376,6 +385,26 @@ fn build_cli(mode: Arc<Mutex<Option<Mode>>>) -> flag_rs::Command {
                             provider: ctx.args().first().cloned(),
                         },
                     );
+                    Ok(())
+                })
+                .build(),
+            CommandBuilder::new("settings")
+                .short("Open a standalone settings window")
+                .flag(Flag::string("host").usage("Name the host application (arcana)"))
+                .run(move |ctx| {
+                    let arcana = match ctx.flag("host").map(String::as_str) {
+                        None => false,
+                        Some("arcana") => true,
+                        Some(_) => return Err(flag_rs::Error::Validation("unknown settings host".into())),
+                    };
+                    set(&settings_mode, Mode::Settings { common: common(ctx)?, arcana });
+                    Ok(())
+                })
+                .build(),
+            CommandBuilder::new("selection")
+                .short("Print the effective model, agent, and reasoning effort as JSON")
+                .run(move |ctx| {
+                    set(&selection_mode, Mode::Selection { common: common(ctx)? });
                     Ok(())
                 })
                 .build(),
@@ -606,7 +635,7 @@ fn build_cli(mode: Arc<Mutex<Option<Mode>>>) -> flag_rs::Command {
             #[cfg(feature = "web-ui")]
             CommandBuilder::new("serve")
                 .short("Open mage in a browser: serves the web UI for this project and prints its link")
-                .flag(Flag::string("host").usage("Address to listen on (default 127.0.0.1; others need --tls-cert and --tls-key)"))
+                .flag(Flag::string("host").usage("Address to listen on (default 127.0.0.1; non-loopback uses HTTPS)"))
                 .flag(Flag::string("port").usage("Port (default 7420)"))
                 .flag(Flag::string("tls-cert").usage("PEM certificate, for HTTPS"))
                 .flag(Flag::string("tls-key").usage("PEM private key, for HTTPS"))
@@ -816,6 +845,7 @@ pub fn main() {
     set_sigpipe(matches!(
         mode,
         Mode::Models { .. }
+            | Mode::Selection { .. }
             | Mode::Providers { .. }
             | Mode::Skills { .. }
             | Mode::Sessions { .. }
@@ -853,6 +883,39 @@ fn dispatch(mode: Mode, cli: &flag_rs::Command) -> anyhow::Result<i32> {
             println!("{}", cli.generate_completion(shell));
             Ok(0)
         }
+        Mode::Settings { common, arcana } => {
+            #[cfg(feature = "desktop")]
+            {
+                let (ws, selection) = load_workspace(&common)?;
+                crate::ui::run_settings(
+                    ws,
+                    selection,
+                    if arcana {
+                        "Arcana Settings"
+                    } else {
+                        "Mage Settings"
+                    },
+                );
+                Ok(0)
+            }
+            #[cfg(not(feature = "desktop"))]
+            {
+                let _ = (common, arcana);
+                anyhow::bail!("this build has no GUI (rebuild with the `desktop` feature)");
+            }
+        }
+        Mode::Selection { common } => {
+            let (_, selection) = load_workspace(&common)?;
+            println!(
+                "{}",
+                serde_json::json!({
+                    "model": selection.model,
+                    "agent": selection.agent,
+                    "effort": selection.effort.as_str(),
+                })
+            );
+            Ok(0)
+        }
         Mode::Gui { common, prompt } => {
             // Ctrl+C in the terminal that launched the window shouldn't close it (quit from the
             // window). A handler, not SIG_IGN, so commands mage runs still get Ctrl+C normally.
@@ -867,6 +930,7 @@ fn dispatch(mode: Mode, cli: &flag_rs::Command) -> anyhow::Result<i32> {
             }
             // The window remembers the last effort; an explicit -e wins.
             if common.effort.is_none()
+                && workspace.config.effort.is_none()
                 && let Some(effort) = state::State::load().effort
             {
                 selection.effort = effort;
@@ -1387,6 +1451,8 @@ fn dispatch(mode: Mode, cli: &flag_rs::Command) -> anyhow::Result<i32> {
                 anyhow::bail!(org::get().refusal("The web UI"));
             }
             let (workspace, _) = load_workspace(&common)?;
+            #[cfg(feature = "desktop")]
+            crate::ui::theme::init_palette(workspace.config.theme.as_deref());
             let addr: std::net::SocketAddr = format!("{host}:{port}")
                 .parse()
                 .or_else(|_| format!("[{host}]:{port}").parse())
@@ -1402,7 +1468,7 @@ fn dispatch(mode: Mode, cli: &flag_rs::Command) -> anyhow::Result<i32> {
                 println!(
                     "mage's web UI for {}:\n{}",
                     workspace.cwd.display(),
-                    server.url
+                    server.url()
                 );
                 println!("(ctrl-c stops it)");
                 let _ = tokio::signal::ctrl_c().await;

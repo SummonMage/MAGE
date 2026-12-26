@@ -10,12 +10,32 @@ use crate::session::{Entry, ToolState};
 use crate::tools::{Agent, DisplayKind, ToolMeta};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    Animation, AnimationExt as _, AnyElement, Context, FontWeight, Hsla, InteractiveElement,
-    IntoElement, MouseButton, ParentElement, Render, ScrollWheelEvent, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, px,
+    Animation, AnimationExt as _, AnyElement, Context, CursorStyle, DispatchPhase, FontWeight,
+    Hsla, InteractiveElement, IntoElement, MouseButton, MouseMoveEvent, MouseUpEvent,
+    ParentElement, Render, ScrollWheelEvent, SharedString, StatefulInteractiveElement, Styled,
+    Window, canvas, div, px,
 };
 use gpui::{ListOffset, list};
 use std::time::{Duration, Instant};
+
+const APP_BAR_WIDTH: f32 = 44.;
+const SIDEBAR_DEFAULT_WIDTH: f32 = 340.;
+
+fn clamp_sidebar_width(width: f32, available: f32) -> f32 {
+    width.clamp(160., (available - 240.).max(160.))
+}
+
+pub(super) struct SidebarDrag {
+    start_x: f32,
+    pointer_x: f32,
+    start_width: f32,
+}
+
+impl SidebarDrag {
+    fn width_at(&self, pointer_x: f32, available: f32) -> f32 {
+        clamp_sidebar_width(self.start_width + self.start_x - pointer_x, available)
+    }
+}
 
 // Both ends of a pointer click must belong to the pane showing the transcript
 // link, even after scrolling or a relayout.
@@ -268,6 +288,10 @@ impl MageView {
                             this.listen(window, cx);
                         })),
                 );
+            #[cfg(all(feature = "assist", feature = "local-voice"))]
+            if let Some(label) = self.assist_wake.label() {
+                meta = meta.child(div().text_color(theme::warning()).child(label));
+            }
             if self.voice.assistant.is_some() {
                 meta =
                     meta.child(
@@ -1490,7 +1514,79 @@ impl MageView {
             .on_click(cx.listener(|this, _, window, cx| this.toggle_sidebar(window, cx)))
     }
 
-    fn render_sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_sidebar(&self, available: f32, cx: &mut Context<Self>) -> AnyElement {
+        let width = self.sidebar_drag.as_ref().map_or_else(
+            || {
+                clamp_sidebar_width(
+                    self.sidebar_width.unwrap_or(SIDEBAR_DEFAULT_WIDTH),
+                    available,
+                )
+            },
+            |drag| drag.width_at(drag.pointer_x, available),
+        );
+        let pane = cx.entity().downgrade();
+        // Track the drag even when the pointer leaves the divider or crosses another pane.
+        let tracker = canvas(
+            |_, _, _| {},
+            move |_, _, window, _| {
+                let moved = pane.clone();
+                window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+                    if phase == DispatchPhase::Capture {
+                        let _ = moved.update(cx, |view, cx| {
+                            if let Some(drag) = &mut view.sidebar_drag {
+                                drag.pointer_x = f32::from(event.position.x);
+                                cx.notify();
+                            }
+                        });
+                    }
+                });
+                window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
+                    if phase == DispatchPhase::Capture && event.button == MouseButton::Left {
+                        let _ = pane.update(cx, |view, cx| {
+                            if let Some(drag) = view.sidebar_drag.take() {
+                                let width = drag.width_at(f32::from(event.position.x), available);
+                                if width != drag.start_width {
+                                    view.sidebar_width = Some(width);
+                                    crate::state::State::update(|state| {
+                                        state.sidebar_width = Some(width);
+                                    });
+                                }
+                                cx.notify();
+                            }
+                        });
+                    }
+                });
+            },
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full();
+        let divider = div()
+            .id("sidebar-divider")
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .left_0()
+            .w(px(6.))
+            .border_l_1()
+            .border_color(theme::border())
+            .cursor(CursorStyle::ResizeLeftRight)
+            .hover(|d| d.bg(theme::border()))
+            .when(self.sidebar_drag.is_some(), |d| d.bg(theme::primary()))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |view, event: &gpui::MouseDownEvent, _, cx| {
+                    let x = f32::from(event.position.x);
+                    view.sidebar_drag = Some(SidebarDrag {
+                        start_x: x,
+                        pointer_x: x,
+                        start_width: width,
+                    });
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            );
         let section = |title: &str| {
             div()
                 .font_weight(FontWeight::BOLD)
@@ -1941,7 +2037,8 @@ impl MageView {
 
         // Keep the collapse control visible even when the task list is long.
         div()
-            .w(px(340.))
+            .relative()
+            .w(px(width))
             .flex_none()
             .h_full()
             .flex()
@@ -1974,12 +2071,27 @@ impl MageView {
                     .track_scroll(&self.sidebar_scroll)
                     .child(column),
             )
+            .child(tracker)
+            .child(divider)
             .into_any_element()
     }
 }
 
 impl Render for MageView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.settings_only {
+            return div()
+                .key_context("Workspace")
+                .size_full()
+                .text_color(theme::text())
+                .bg(theme::raised())
+                .on_action(cx.listener(|this, _: &Interrupt, window, cx| {
+                    this.close_settings_page(window, cx);
+                }))
+                .child(self.render_settings_page(window, cx))
+                .children(self.render_toast())
+                .into_any_element();
+        }
         self.sync_window_title(window);
         self.window_active = window.is_window_active();
         if self.focus_approval && self.approvals.contains_key(&self.tab_id) {
@@ -2159,7 +2271,8 @@ impl Render for MageView {
                 .map(|(_, t)| t.clone())
         };
         let mut body = div().flex_1().min_h_0().flex().flex_row();
-        if self.kanban_bar() {
+        let app_bar = self.kanban_bar();
+        if app_bar {
             body = body.child(self.render_app_bar(cx));
         }
         #[cfg(feature = "terminal")]
@@ -2170,6 +2283,9 @@ impl Render for MageView {
         let kanban = self.showing_kanban.then(|| self.kanban.clone()).flatten();
         #[cfg(not(feature = "kanban"))]
         let kanban: Option<()> = None;
+        if !sidebar || kanban.is_some() {
+            self.sidebar_drag = None;
+        }
         match kanban {
             #[cfg(feature = "kanban")]
             Some(view) => body = body.child(div().flex_1().min_w_0().h_full().child(view)),
@@ -2184,7 +2300,14 @@ impl Render for MageView {
                         .child(main),
                 );
                 if sidebar {
-                    body = body.child(self.render_sidebar(cx));
+                    let viewport = f32::from(window.viewport_size().width);
+                    let available = viewport - if app_bar { APP_BAR_WIDTH } else { 0. };
+                    #[cfg(feature = "terminal")]
+                    let available = available
+                        - terminal
+                            .as_ref()
+                            .map_or(0., |(_, pane)| pane.read(cx).side_width(viewport));
+                    body = body.child(self.render_sidebar(available, cx));
                 }
             }
         }
@@ -2200,7 +2323,12 @@ impl Render for MageView {
                     .bg(gpui::rgb(0x991b1b))
                     .text_color(gpui::rgb(0xffffff))
                     .px(px(12.))
-                    .child("RECORDING · Desktop Assist · Stop with mage assist stop"),
+                    .child(format!(
+                        "{} · {} · {}: mage assist stop",
+                        assist::labels().recording,
+                        assist::labels().title,
+                        assist::labels().stop
+                    )),
             );
         }
         #[cfg(feature = "terminal")]
@@ -2250,26 +2378,7 @@ impl Render for MageView {
             root = root.child(self.render_settings_page(window, cx));
         }
 
-        if let Some((text, _, error)) = &self.toast {
-            root = root.child(
-                div()
-                    .absolute()
-                    .top(px(super::titlebar::HEIGHT + 12.))
-                    .right(px(16.))
-                    .max_w(px(480.))
-                    .bg(theme::raised_high())
-                    .border_l_2()
-                    .border_color(if *error {
-                        theme::error()
-                    } else {
-                        theme::primary()
-                    })
-                    .px(px(14.))
-                    .py(px(8.))
-                    .shadow_lg()
-                    .child(text.clone()),
-            );
-        }
+        root = root.children(self.render_toast());
         // The voice visualizer, over the rest while the voice is in use.
         #[cfg(feature = "local-voice")]
         {
@@ -2278,6 +2387,30 @@ impl Render for MageView {
         let _ = Agent::Build;
         // Resize edges last, so they sit above everything along the window's border.
         root.children(super::titlebar::resize_handles(window))
+            .into_any_element()
+    }
+}
+
+impl MageView {
+    fn render_toast(&self) -> Option<gpui::Div> {
+        self.toast.as_ref().map(|(text, _, error)| {
+            div()
+                .absolute()
+                .top(px(super::titlebar::HEIGHT + 12.))
+                .right(px(16.))
+                .max_w(px(480.))
+                .bg(theme::raised_high())
+                .border_l_2()
+                .border_color(if *error {
+                    theme::error()
+                } else {
+                    theme::primary()
+                })
+                .px(px(14.))
+                .py(px(8.))
+                .shadow_lg()
+                .child(text.clone())
+        })
     }
 }
 
@@ -2318,25 +2451,7 @@ impl MageView {
                 "esc interrupt",
             ));
         }
-        let model = self
-            .selection
-            .model
-            .as_deref()
-            .map(|m| m.split_once('/').map_or(m, |(_, name)| name))
-            .unwrap_or("the model")
-            .to_owned();
-        let label = match self.session.entries.last() {
-            Some(Entry::Thinking { done: false, .. }) => "Thinking".to_owned(),
-            Some(Entry::Tool {
-                state: ToolState::Pending | ToolState::Queued,
-                ..
-            }) => "Preparing tools".to_owned(),
-            Some(Entry::Text { .. }) if running.last_event.elapsed() < Duration::from_secs(2) => {
-                "Writing".to_owned()
-            }
-            Some(Entry::Text { .. }) => format!("{model} is working"),
-            _ => format!("Waiting for {model}"),
-        };
+        let label = running.model_status(&self.session, self.selection.model.as_deref());
         Some(self.status_row(label, running.started, None, "esc interrupt"))
     }
 
@@ -3142,7 +3257,7 @@ impl MageView {
                     .child(gpui::img(image).size(px(22.)))
             };
         let mut bar = div()
-            .w(px(44.))
+            .w(px(APP_BAR_WIDTH))
             .flex_none()
             .h_full()
             .flex()
@@ -3369,6 +3484,20 @@ impl MageView {
 mod tests {
     use super::*;
     use gpui::{Bounds, ClickEvent, MouseClickEvent, point, size};
+
+    #[test]
+    fn sidebar_drag_widens_to_the_left_and_respects_available_space() {
+        let drag = SidebarDrag {
+            start_x: 500.,
+            pointer_x: 500.,
+            start_width: SIDEBAR_DEFAULT_WIDTH,
+        };
+        assert_eq!(drag.width_at(450., 1000.), 390.);
+        assert_eq!(drag.width_at(550., 1000.), 290.);
+        assert_eq!(drag.width_at(0., 800.), 560.);
+        assert_eq!(drag.width_at(900., 800.), 160.);
+        assert_eq!(drag.width_at(500., 300.), 160.);
+    }
 
     #[test]
     fn talk_click_cannot_open_a_transcript_in_either_pane() {

@@ -263,18 +263,169 @@ pub(super) fn labels(language: &str) -> &'static Labels {
     }
 }
 
+// Keep captions separate from the literal commands inserted into the draft.
+pub(super) struct Menu {
+    pub title: &'static str,
+    pub hint: &'static str,
+    pub kept: &'static str,
+    pub displays: &'static str,
+    pub controls: &'static str,
+    pub numbers: &'static str,
+    pub workflows: &'static str,
+    #[cfg_attr(not(feature = "assist-audio"), allow(dead_code))]
+    pub audio: &'static str,
+    pub apps: &'static str,
+    pub failures: &'static str,
+    #[cfg_attr(not(feature = "assist-ocr"), allow(dead_code))]
+    pub caption: &'static str,
+    pub diagnostics: &'static str,
+    pub retention: &'static str,
+    pub permissions: &'static str,
+    macos: &'static str,
+    windows: &'static str,
+    wayland: &'static str,
+    x11: &'static str,
+}
+
+static MENU: Menu = Menu {
+    title: "Commands",
+    hint: "Choose a command to draft it. Review it before pressing Run.",
+    kept: "Your draft is unchanged. Clear it first to continue.",
+    displays: "Displays",
+    controls: "Accessible controls",
+    numbers: "Number controls",
+    workflows: "Saved workflows",
+    audio: "Audio devices",
+    apps: "Available apps and folders",
+    failures: "Planning failures",
+    caption: "Describe screen locally",
+    diagnostics: "Build and status",
+    retention: "Data retention",
+    permissions: "Permission help",
+    macos: "In System Settings → Privacy & Security, check Screen & System Audio Recording for capture, Accessibility and Input Monitoring for control, and Microphone for voice. Enable only what you need for a trusted MAGE build. Reopen MAGE if prompted.",
+    windows: "For voice, check Settings → Privacy & security → Microphone → Let desktop apps access your microphone. For control, use a non-elevated target in the same session as MAGE. Protected windows may block capture or input.",
+    wayland: "For capture, run observe and review the desktop portal prompt. Select only the intended source or cancel. If no prompt appears, check your desktop’s screenshot portal. For voice, check the input device and microphone access in system settings.",
+    x11: "Run MAGE in the same X11 session as the target. For controls, enable accessibility in desktop settings and check that the app supports AT-SPI. For voice, check the input device and mute switch in Sound settings.",
+};
+
+static MENU_HANS: Menu = Menu {
+    title: "命令",
+    hint: "选择命令只会填入草稿。请先检查，再按“运行”。",
+    kept: "已保留原草稿。请先清空草稿，再继续。",
+    displays: "显示器",
+    controls: "辅助功能控件",
+    numbers: "显示控件编号",
+    workflows: "已保存的工作流",
+    audio: "音频设备",
+    apps: "可用应用和文件夹",
+    failures: "规划失败记录",
+    caption: "在本机描述屏幕",
+    diagnostics: "构建和状态",
+    retention: "数据保留",
+    permissions: "权限帮助",
+    macos: "在“系统设置 → 隐私与安全性”中，检查截屏所需的“屏幕与系统音频录制”、控制所需的“辅助功能”和“输入监控”，以及语音所需的“麦克风”。仅为可信的 MAGE 版本启用所需权限。若有提示，请重新打开 MAGE。",
+    windows: "使用语音前，请检查“设置 → 隐私和安全性 → 麦克风 → 允许桌面应用访问麦克风”。控制时，请在与 MAGE 相同的会话中使用非管理员权限的目标应用。受保护的窗口可能阻止截屏或输入。",
+    wayland: "截屏时，运行 observe 并检查桌面门户提示。仅选择目标来源，或取消。若无提示，请检查桌面的截屏门户。使用语音前，请在系统设置中检查输入设备和麦克风权限。",
+    x11: "请在与目标应用相同的 X11 会话中运行 MAGE。要查看控件，请在桌面设置中启用辅助功能，并确认应用支持 AT-SPI。使用语音前，请在声音设置中检查输入设备和静音开关。",
+};
+
+static MENU_HANT: Menu = Menu {
+    title: "指令",
+    hint: "選擇指令只會填入草稿。請先檢查，再按「執行」。",
+    kept: "已保留原草稿。請先清空草稿，再繼續。",
+    displays: "顯示器",
+    controls: "輔助使用控制項",
+    numbers: "顯示控制項編號",
+    workflows: "已儲存的工作流程",
+    audio: "音訊裝置",
+    apps: "可用的應用程式和資料夾",
+    failures: "規劃失敗記錄",
+    caption: "在本機描述畫面",
+    diagnostics: "建置和狀態",
+    retention: "資料保留",
+    permissions: "權限說明",
+    macos: "在「系統設定 → 隱私權與安全性」中，檢查擷取所需的「螢幕與系統音訊錄製」、控制所需的「輔助使用」和「輸入監控」，以及語音所需的「麥克風」。僅為可信任的 MAGE 版本啟用所需權限。若有提示，請重新開啟 MAGE。",
+    windows: "使用語音前，請檢查「設定 → 隱私權與安全性 → 麥克風 → 讓桌面應用程式存取您的麥克風」。控制時，請在與 MAGE 相同的工作階段中使用非系統管理員權限的目標應用程式。受保護的視窗可能阻止擷取或輸入。",
+    wayland: "擷取螢幕時，執行 observe 並檢查桌面入口網站提示。僅選擇目標來源，或取消。若無提示，請檢查桌面的螢幕擷取入口網站。使用語音前，請在系統設定中檢查輸入裝置和麥克風權限。",
+    x11: "請在與目標應用程式相同的 X11 工作階段中執行 MAGE。若要查看控制項，請在桌面設定中啟用輔助使用，並確認應用程式支援 AT-SPI。使用語音前，請在聲音設定中檢查輸入裝置和靜音開關。",
+};
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+pub(super) struct Settings {
+    pub hint: &'static str,
+    pub microphone: &'static str,
+    #[cfg(target_os = "macos")]
+    pub recording: &'static str,
+    #[cfg(target_os = "macos")]
+    pub accessibility: &'static str,
+    #[cfg(target_os = "macos")]
+    pub monitoring: &'static str,
+}
+
 impl Labels {
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    pub(super) fn settings(&self) -> Settings {
+        let caption = |en, hans, hant| {
+            if std::ptr::eq(self, &HANS) {
+                hans
+            } else if std::ptr::eq(self, &HANT) {
+                hant
+            } else {
+                en
+            }
+        };
+        Settings {
+            hint: caption(
+                "Open system settings. MAGE does not request or change permissions here.",
+                "打开系统设置。MAGE 不会在此请求或更改权限。",
+                "開啟系統設定。MAGE 不會在此要求或變更權限。",
+            ),
+            microphone: caption("Microphone", "麦克风", "麥克風"),
+            #[cfg(target_os = "macos")]
+            recording: caption("Screen Recording", "屏幕录制", "螢幕錄製"),
+            #[cfg(target_os = "macos")]
+            accessibility: caption("Accessibility", "辅助功能", "輔助使用"),
+            #[cfg(target_os = "macos")]
+            monitoring: caption("Input Monitoring", "输入监控", "輸入監控"),
+        }
+    }
+
+    pub(super) fn menu(&self) -> &'static Menu {
+        if std::ptr::eq(self, &HANS) {
+            &MENU_HANS
+        } else if std::ptr::eq(self, &HANT) {
+            &MENU_HANT
+        } else {
+            &MENU
+        }
+    }
+
+    pub(super) fn permission_help(&self) -> &'static str {
+        let menu = self.menu();
+        #[cfg(target_os = "linux")]
+        if crate::assist::wayland() {
+            return menu.wayland;
+        }
+        match std::env::consts::OS {
+            "macos" => menu.macos,
+            "windows" => menu.windows,
+            _ => menu.x11,
+        }
+    }
+
     pub fn setup_text(&self) -> String {
         let feature = |on| if on { self.enabled } else { self.disabled };
         format!(
-            "{}\n{} · {}: {} · OCR: {} · WebM: {}. {}",
+            "{}\n{} · {}: {} · OCR: {} · WebM: {}. {}\n{}: {}",
             self.help,
             std::env::consts::OS,
             self.audio,
             feature(cfg!(feature = "assist-audio")),
             feature(cfg!(feature = "assist-ocr")),
             feature(cfg!(feature = "assist-webm")),
-            self.permissions
+            self.permissions,
+            self.menu().permissions,
+            self.permission_help(),
         )
     }
 }
@@ -295,7 +446,7 @@ pub(super) static EN: Labels = Labels {
     reviewing: "Awaiting review",
     checking: "Checking profile",
     ready: "Ready",
-    help: "Setup: allow screen capture and accessibility for MAGE. Try displays, then display 0 and observe.\nUse target controls or target type TEXT. Switch to the other app in 3s, then return for review. Escape stops.",
+    help: "Setup: try displays, then display 0 and observe.\nUse target controls or target type TEXT. Switch to the other app in 3s, then return for review. Escape stops.",
     audio: "Audio",
     enabled: "true",
     disabled: "false",
@@ -1283,7 +1434,7 @@ static HANS: Labels = Labels {
     reviewing: "等待审核",
     checking: "正在检查用户配置",
     ready: "就绪",
-    help: "设置：请授予 MAGE 屏幕捕获和辅助功能权限。依次尝试 displays、display 0 和 observe。\n使用 target controls 或 target type TEXT。请在 3 秒内切换到其他应用，然后返回审核。按 Esc 停止。",
+    help: "设置：依次尝试 displays、display 0 和 observe。\n使用 target controls 或 target type TEXT。请在 3 秒内切换到其他应用，然后返回审核。按 Esc 停止。",
     audio: "音频",
     enabled: "支持",
     disabled: "不支持",
@@ -1415,7 +1566,7 @@ static HANT: Labels = Labels {
     reviewing: "等待審核",
     checking: "正在檢查使用者設定",
     ready: "就緒",
-    help: "設定：請授予 MAGE 螢幕擷取與輔助使用權限。依序嘗試 displays、display 0 和 observe。\n使用 target controls 或 target type TEXT。請在 3 秒內切換到其他應用程式，然後返回審核。按 Esc 停止。",
+    help: "設定：依序嘗試 displays、display 0 和 observe。\n使用 target controls 或 target type TEXT。請在 3 秒內切換到其他應用程式，然後返回審核。按 Esc 停止。",
     audio: "音訊",
     enabled: "支援",
     disabled: "不支援",

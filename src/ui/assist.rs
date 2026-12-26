@@ -2,6 +2,10 @@
 mod editor;
 mod locale;
 mod messages;
+#[cfg(feature = "local-voice")]
+mod wake;
+#[cfg(feature = "local-voice")]
+pub(super) use wake::Wake;
 
 use super::{
     Interrupt,
@@ -21,6 +25,14 @@ use std::time::Duration;
 enum Local {
     Suggest,
     Preview,
+    Setup,
+    Menu,
+    Zoom,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Panel {
+    Commands,
     Setup,
 }
 
@@ -101,6 +113,8 @@ pub(super) struct Bar {
     editor: Option<editor::Editor>,
     status: String,
     image: Option<Arc<Image>>,
+    panel: Option<Panel>,
+    zoom: u8,
 }
 
 // Keep the request guard on the originating tab. A late close or redraw from
@@ -166,19 +180,34 @@ impl MageView {
                 .is_none_or(|bar| bar.task.is_none() && bar.pending.is_none() && !bar.changing)
     }
 
-    pub(super) fn monitor_assist(cx: &mut Context<Self>) -> Option<Task<()>> {
-        if !*ENABLED {
+    pub(super) fn monitor_assist(
+        settings_only: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Task<()>> {
+        if !*ENABLED || settings_only {
             return None;
         }
-        Some(cx.spawn(async move |this, cx| {
+        Some(cx.spawn_in(window, async move |this, cx| {
             loop {
                 let profile = cx
                     .background_executor()
                     .spawn(async { crate::assist::profile_status() })
                     .await;
+                #[cfg(feature = "local-voice")]
+                let phrase = cx
+                    .background_executor()
+                    .spawn(async { wake::phrase() })
+                    .await;
                 if this
-                    .update(cx, |this, cx| {
+                    .update_in(cx, |this, _window, cx| {
                         let recording = profile.recording == "recording";
+                        #[cfg(feature = "local-voice")]
+                        this.monitor_wake(
+                            phrase.filter(|_| !profile.paused && !recording),
+                            _window,
+                            cx,
+                        );
                         if this.assist_recording != recording {
                             this.assist_recording = recording;
                             cx.notify();
@@ -208,10 +237,16 @@ impl MageView {
     }
 
     pub(super) fn toggle_assist(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(feature = "local-voice")]
+        self.assist_wake.stop();
         if self.assist.take().is_some() || !crate::assist::enabled() {
             cx.notify();
             return;
         }
+        self.open_assist(None, window, cx);
+    }
+
+    fn open_assist(&mut self, draft: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
         let display = window.display(cx);
         let screen = display
             .as_ref()
@@ -251,7 +286,14 @@ impl MageView {
                     });
                     true
                 });
-                owner.update(app, |this, cx| this.attach_bar(window, cx));
+                owner.update(app, |this, cx| {
+                    this.attach_bar(window, cx);
+                    if let Some(text) = draft
+                        && let Some(bar) = &this.assist
+                    {
+                        bar.input.update(cx, |input, cx| input.set_text(&text, cx));
+                    }
+                });
                 app.new(|cx| Overlay {
                     owner: owner.downgrade(),
                     _updates: cx.observe(&owner, |_, _, cx| cx.notify()),
@@ -300,6 +342,8 @@ impl MageView {
             editor: None,
             status: labels().help.into(),
             image: None,
+            panel: None,
+            zoom: 1,
         });
         cx.notify();
     }
@@ -337,14 +381,30 @@ impl MageView {
 
     fn local_assist(&mut self, action: Local, cx: &mut Context<Self>) {
         let Some(bar) = &mut self.assist else { return };
-        if bar.task.is_some() {
+        if matches!(action, Local::Zoom) && bar.image.is_some() {
+            bar.zoom = if bar.zoom == 4 { 1 } else { bar.zoom * 2 };
+            cx.notify();
+            return;
+        }
+        if bar.task.is_some() || bar.pending.is_some() {
+            return;
+        }
+        if matches!(action, Local::Menu) {
+            bar.panel = (bar.panel != Some(Panel::Commands)).then_some(Panel::Commands);
+            cx.notify();
             return;
         }
         let text = bar.input.read(cx).text().to_owned();
         bar.image = None;
+        bar.panel = None;
+        bar.zoom = 1;
         bar.status = match action {
+            Local::Menu | Local::Zoom => return,
             Local::Suggest => suggestions(&text),
-            Local::Setup => labels().setup_text(),
+            Local::Setup => {
+                bar.panel = Some(Panel::Setup);
+                labels().setup_text()
+            }
             Local::Preview => {
                 bar.task = Some(cx.spawn(async move |this, cx| {
                     let result = cx
@@ -389,21 +449,20 @@ impl MageView {
             return;
         }
         let text = bar.input.read(cx).text().trim_start().to_owned();
-        if text.trim_end().eq_ignore_ascii_case("stop") && bar.task.is_some() && !bar.changing {
+        let command = crate::assist::commands::dispatch_text(&text);
+        if command == "stop" && bar.task.is_some() && !bar.changing {
             bar.cancel();
             bar.input.update(cx, |input, cx| input.set_text("", cx));
             bar.status = labels().stopping.into();
             cx.notify();
             return;
         }
-        if text.trim_end().eq_ignore_ascii_case("stop") {
+        if command == "stop" {
             self.toggle_assist(window, cx);
             return;
         }
-        if text.trim_end().eq_ignore_ascii_case("pause")
-            || text.trim_end().eq_ignore_ascii_case("resume")
-        {
-            let pause = text.trim_end().eq_ignore_ascii_case("pause");
+        if command == "pause" || command == "resume" {
+            let pause = command == "pause";
             bar.input.update(cx, |input, cx| input.set_text("", cx));
             self.change_pause(pause, cx);
             return;
@@ -412,15 +471,15 @@ impl MageView {
             return;
         }
         bar.input.update(cx, |input, cx| input.set_text("", cx));
-        if text.trim_end().eq_ignore_ascii_case("setup") {
-            bar.status = labels().setup_text();
-            bar.image = None;
-            cx.notify();
+        if command == "setup" {
+            self.local_assist(Local::Setup, cx);
             return;
         }
+        bar.panel = None;
+        bar.zoom = 1;
         bar.status = if text.starts_with("target ") {
             labels().handoff
-        } else if text.starts_with("listen") {
+        } else if command.starts_with("listen") {
             crate::assist::activity_labels().listening
         } else {
             crate::assist::activity_labels().working
@@ -573,7 +632,35 @@ impl Bar {
         self.profile.as_ref().is_some_and(|p| p.paused)
     }
 
+    fn visible_panel(&self) -> Option<Panel> {
+        if self.task.is_some()
+            || self.pending.is_some()
+            || self.editor.is_some()
+            || self.changing
+            || self.paused()
+        {
+            return None;
+        }
+        self.panel
+    }
+
+    fn panel_click(&mut self, panel: Panel, window: &Window, cx: &mut Context<MageView>) -> bool {
+        if self.visible_panel() != Some(panel)
+            || self.overlay != window.window_handle()
+            || !window.is_window_active()
+        {
+            return false;
+        }
+        if !self.input.read(cx).text().is_empty() {
+            self.status = labels().menu().kept.into();
+            cx.notify();
+            return false;
+        }
+        true
+    }
+
     fn cancel(&mut self) {
+        self.panel = None;
         self.guard.close();
         self.guard = Arc::default();
         self.pending = None;
@@ -604,6 +691,18 @@ impl Bar {
             _ => ui.ready,
         };
         let mut tools = div().flex().flex_wrap().gap(px(16.));
+        if self.image.is_some() {
+            let zoom = match self.zoom {
+                2 => "2× → 4×",
+                4 => "4× → 1×",
+                _ => "1× → 2×",
+            };
+            tools =
+                tools
+                    .child(button("assist-zoom", zoom).on_click(
+                        cx.listener(|this, _, _, cx| this.local_assist(Local::Zoom, cx)),
+                    ));
+        }
         if self.paused() {
             tools = tools.child(
                 button("assist-resume", ui.resume)
@@ -620,6 +719,7 @@ impl Bar {
                 cx.listener(|this, _, window, cx| editor::Editor::launch(this, window, cx)),
             ));
             for (id, name, action) in [
+                ("assist-menu", ui.menu().title, Local::Menu),
                 ("assist-setup", ui.setup, Local::Setup),
                 ("assist-suggest", ui.suggest, Local::Suggest),
                 ("assist-preview", ui.preview, Local::Preview),
@@ -666,6 +766,108 @@ impl Bar {
                         cx.listener(|this, _, window, cx| this.toggle_assist(window, cx)),
                     )),
             );
+        if self.visible_panel() == Some(Panel::Commands) {
+            let captions = ui.menu();
+            let mut menu = div().flex().flex_wrap().gap(px(12.)).child(
+                button("assist-menu-permissions", captions.permissions)
+                    .on_click(cx.listener(|this, _, _, cx| this.local_assist(Local::Setup, cx))),
+            );
+            for (id, caption, command) in [
+                ("assist-menu-displays", captions.displays, "displays"),
+                ("assist-menu-controls", captions.controls, "controls"),
+                ("assist-menu-numbers", captions.numbers, "show numbers"),
+                #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+                ("assist-menu-apps", captions.apps, "apps"),
+                (
+                    "assist-menu-workflows",
+                    captions.workflows,
+                    "list workflows",
+                ),
+                ("assist-menu-failures", captions.failures, "plan failures"),
+                #[cfg(feature = "assist-ocr")]
+                ("assist-menu-caption", captions.caption, "caption"),
+                #[cfg(feature = "assist-audio")]
+                ("assist-menu-audio", captions.audio, "audio-devices"),
+                (
+                    "assist-menu-diagnostics",
+                    captions.diagnostics,
+                    "diagnostics",
+                ),
+                ("assist-menu-retention", captions.retention, "retention"),
+            ] {
+                menu = menu.child(button(id, caption).on_click(cx.listener(
+                    move |this, _, window, cx| {
+                        let Some(bar) = &mut this.assist else { return };
+                        if !bar.panel_click(Panel::Commands, window, cx) {
+                            return;
+                        }
+                        bar.panel = None;
+                        bar.status = captions.hint.into();
+                        bar.input
+                            .update(cx, |input, cx| input.set_text(command, cx));
+                        cx.notify();
+                    },
+                )));
+            }
+            panel = panel.child(captions.hint).child(menu);
+        }
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        if let Some(origin) = self.visible_panel() {
+            let settings = ui.settings();
+            // Only native settings panes belong here. Never use a draft, profile or
+            // localized string as a destination, or dispatch a link on setup itself.
+            #[cfg(target_os = "macos")]
+            let links = [
+                (
+                    settings.recording,
+                    "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture",
+                ),
+                (
+                    settings.accessibility,
+                    "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility",
+                ),
+                (
+                    settings.monitoring,
+                    "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent",
+                ),
+                (
+                    settings.microphone,
+                    "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone",
+                ),
+            ];
+            #[cfg(target_os = "windows")]
+            let links = [(settings.microphone, "ms-settings:privacy-microphone")];
+            let mut row = div().flex().flex_wrap().gap(px(16.));
+            for (caption, uri) in links {
+                row = row.child(button(uri, caption).on_click(cx.listener(
+                    move |this, _, window, cx| {
+                        if let Some(bar) = &mut this.assist
+                            && bar.panel_click(origin, window, cx)
+                        {
+                            cx.open_url(uri);
+                        }
+                    },
+                )));
+            }
+            panel = panel.child(settings.hint).child(row);
+        }
+        let magnifier = |image: &Arc<Image>| {
+            let scale = f32::from(self.zoom);
+            div()
+                .id("assist-magnifier")
+                .w_full()
+                .h(px(160.))
+                .flex_shrink_0()
+                .overflow_x_scroll()
+                .overflow_y_scroll()
+                .child(
+                    img(image.clone())
+                        .w(gpui::relative(scale))
+                        .h(px(160. * scale))
+                        .flex_shrink_0()
+                        .object_fit(gpui::ObjectFit::Contain),
+                )
+        };
         let mut output = div()
             .id("assist-output")
             .max_h(px(230.))
@@ -673,12 +875,7 @@ impl Bar {
         if let Some(review) = &self.pending {
             output = output.child(review.summary.clone());
             if let Some(image) = &self.image {
-                panel = panel.child(
-                    img(image.clone())
-                        .w_full()
-                        .h(px(160.))
-                        .object_fit(gpui::ObjectFit::Contain),
-                );
+                panel = panel.child(magnifier(image));
             }
             let deny = button("assist-deny", ui.deny)
                 .on_click(cx.listener(|this, _, _, cx| this.answer_assist(false, cx)));
@@ -695,12 +892,7 @@ impl Bar {
                 .child(div().flex().gap(px(16.)).child(deny).child(allow));
         } else {
             if let Some(image) = &self.image {
-                output = output.child(
-                    img(image.clone())
-                        .w_full()
-                        .h(px(160.))
-                        .object_fit(gpui::ObjectFit::Contain),
-                );
+                output = output.child(magnifier(image));
             }
             panel = panel.child(output.child(self.status.clone()));
         }

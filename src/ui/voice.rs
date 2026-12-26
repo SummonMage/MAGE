@@ -27,7 +27,7 @@ pub struct Voice {
 
 impl Voice {
     /// Whether it's busy with sound (so the assistant doesn't listen to itself).
-    fn busy(&mut self) -> bool {
+    pub(super) fn busy(&mut self) -> bool {
         self.listening.is_some() || self.speaking.as_mut().is_some_and(|s| s.busy())
     }
 }
@@ -35,6 +35,8 @@ impl Voice {
 impl MageView {
     /// `ctrl-x v`: listen now, or stop listening.
     pub(super) fn listen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(all(feature = "assist", feature = "local-voice"))]
+        self.assist_wake.stop();
         if let Some(stop) = &self.voice.listening {
             stop.store(true, Ordering::Relaxed);
             return;
@@ -128,6 +130,8 @@ impl MageView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        #[cfg(all(feature = "assist", feature = "local-voice"))]
+        self.assist_wake.stop();
         let on = match args.trim() {
             "on" => true,
             "off" => false,
@@ -224,6 +228,8 @@ impl MageView {
 
     /// Reads `text` aloud with the voice settings, stopping anything already speaking.
     pub(super) fn say(&mut self, text: String, cx: &mut Context<Self>) {
+        #[cfg(all(feature = "assist", feature = "local-voice"))]
+        self.assist_wake.stop();
         self.stop_speaking();
         let (settings, config) = (self.ws.config.voice.clone(), self.ws.config.clone());
         #[cfg(feature = "local-voice")]

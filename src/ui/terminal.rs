@@ -351,6 +351,14 @@ impl TerminalPane {
         });
     }
 
+    pub(super) fn side_width(&self, viewport: f32) -> f32 {
+        if self.dock.beside() {
+            clamp_width(self.width, viewport)
+        } else {
+            0.
+        }
+    }
+
     pub fn copy_layout(&mut self, previous: &Self) {
         self.dock = previous.dock;
         self.width = previous.width;

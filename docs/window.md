@@ -1,6 +1,6 @@
 # Using the window
 
-With [Desktop Assist](assist.md) enabled, **Ctrl-X, J** opens the tab's
+With [Desktop Assist](assist.md) enabled, **Ctrl-Shift-X, J** opens the tab's
 command bar. Escape stops the task. Closing an idle bar does not stop another bar.
 
 ## The interface
@@ -21,16 +21,23 @@ command bar. Escape stops the task. Closing an idle bar does not stop another ba
 | `ctrl-x g` | Toggle the visualizer |
 | `ctrl-x y` | Copy last response |
 | `esc esc` | Interrupt the running turn |
-| `up` / `down` | Prompt history |
-| `ctrl-c` | Copy the selected text; with none, clear the prompt (it never quits; `ctrl-x q` does) |
+| `up` / `down` | Move between rows; browse sent prompts past the first or last row |
+| `ctrl-c` | Copy the selected text without clearing the prompt |
 | `ctrl-shift-c` | Copy the selected text |
 | `ctrl-a` (`cmd-a` on macOS) | Select the whole prompt |
 | `ctrl-left/right` | Move by word; hold Shift to select |
+| `home/end` | Move to the beginning or end of the current wrapped row |
+| `shift-home/end` | Select from the cursor to the beginning or end of the current wrapped row |
+| `ctrl-g` / `ctrl-alt-g` | Jump to the top / bottom of the conversation |
+| `ctrl-z` | Undo a text edit (also `cmd-z` on macOS). Masked fields keep no history. |
 | `ctrl-home/end` | Move to the beginning or end of the prompt; hold Shift to select |
 | `ctrl-backspace`, `ctrl-delete` | Delete the previous or next word |
-| `ctrl-shift-x` | Cut the selection (`ctrl-x` starts a shortcut) |
-| `ctrl-v`, `ctrl-shift-v`, `shift-insert` | Paste into the prompt |
+| `ctrl-x` | Cut the selection |
+| `ctrl-p`, `ctrl-v`, `ctrl-shift-v`, `shift-insert` | Paste into the prompt |
 | `ctrl-d` `ctrl-d` | Close this tab |
+
+While the prompt is focused, use `ctrl-shift-x` instead of `ctrl-x` to start a
+workspace shortcut, for example `ctrl-shift-x m` to pick a model.
 
 Slash commands: `/connect`, `/new`, `/sessions`, `/models`, `/effort [level]`, `/agents`,
 `/skills`, `/init` (write AGENTS.md), `/reload`, `/copy`, `/rename <title>`,
@@ -135,7 +142,8 @@ affects only that session, and reopening it restores both choices.
 
 **Sidebar.** Click **Hide ›** beside the session title to give the conversation more room,
 or **‹ Sidebar** above the prompt to bring back token usage and tasks. `ctrl-x b` toggles
-the same panel. Scrolling a dialog such as Settings leaves the conversation in place.
+the same panel. Drag the sidebar's left edge to resize it; MAGE remembers your preferred
+width. Scrolling a dialog such as Settings leaves the conversation in place.
 
 ## Prompt conveniences
 
