@@ -84,14 +84,16 @@ what goes wrong and how to fix it.
 a judge (the provider's small model, as for titles) reads the goal and the turn: if it's
 done, the goal ends; if not, its instruction starts the next turn; if only you can
 unblock it, the goal pauses. It stops after 10 turns (`goal_max_turns`, also in Settings), and an interrupt pauses it. The
-goal shows above the prompt; `/goal pause`, `/goal resume`, `/goal clear`. Headless:
+goal shows above the prompt; `/goal pause`, `/goal resume`, `/goal clear`. If you switch
+tabs, MAGE keeps checking progress and starting new turns in the background.
+You don't need to return to the tab. Headless:
 `mage run --goal "<objective>"`.
 
 **`/goal continuous <objective>`** is the desktop mode for open-ended work. Each final
 answer is a checkpoint, and MAGE starts the next pass without a separate judge request.
 It pauses if the model reports a specific blocker on a final `GOAL_BLOCKED:` line, or
-if a pass fails or is interrupted. If you switch tabs, the current pass can finish;
-the next pass waits until you return. `/goal pause` prevents the next pass,
+if a pass fails or is interrupted. If you switch tabs, new passes continue in the
+background. `/goal pause` prevents the next pass,
 `/goal resume` continues, and `/goal stop` ends the goal and cancels the active pass.
 The same `goal_max_turns` setting caps automatic passes (10 by default); this is not
 a time or token estimate. Set it before starting the goal.

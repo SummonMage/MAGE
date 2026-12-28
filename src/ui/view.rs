@@ -1267,9 +1267,14 @@ impl MageView {
                     );
                 } else {
                     match self.ws.local_helper() {
-                        Ok(helper) => {
-                            self.start_selected(args.to_owned(), None, Some(helper.model_ref), cx)
-                        }
+                        Ok(helper) => self.start_selected(
+                            self.tab_id,
+                            args.to_owned(),
+                            None,
+                            Some(helper.model_ref),
+                            None,
+                            cx,
+                        ),
                         Err(e) => self.show_toast(e.to_string(), true, cx),
                     }
                 }
@@ -1567,43 +1572,70 @@ impl MageView {
     // ---- Turns ----
 
     pub(super) fn start_turn(&mut self, text: String, cx: &mut Context<Self>) {
-        self.start_with_budget(text, None, cx);
+        self.start_selected(self.tab_id, text, None, None, None, cx);
     }
 
-    fn start_with_budget(
-        &mut self,
-        text: String,
-        budget: Option<crate::providers::budget::InputBudget>,
-        cx: &mut Context<Self>,
-    ) {
-        self.start_selected(text, budget, None, cx);
+    fn tab_selection(&self, tab: u64) -> Selection {
+        let mut selection = self.selection.clone();
+        if let Some(state) = self.background.get(&tab) {
+            state
+                .model_choice
+                .clone()
+                .activate(&mut selection, &state.ws.registry);
+        }
+        selection
     }
 
     fn start_selected(
         &mut self,
+        tab: u64,
         text: String,
         budget: Option<crate::providers::budget::InputBudget>,
         local: Option<String>,
+        images: Option<Vec<agent::Attachment>>,
         cx: &mut Context<Self>,
     ) {
-        // The first prompt means the welcome has done its job.
-        self.dismiss_welcome(cx);
-        if self.session.id.starts_with("sub-") {
+        if tab == self.tab_id {
+            self.dismiss_welcome(cx);
+        }
+        let selected = self.tab_selection(tab);
+        let (ws, session, running, todos, rules, follow) = if tab == self.tab_id {
+            (
+                &mut self.ws,
+                &mut self.session,
+                &mut self.running,
+                &self.todos,
+                &self.session_rules,
+                &mut self.follow,
+            )
+        } else if let Some(state) = self.background.get_mut(&tab) {
+            (
+                &mut state.ws,
+                &mut state.session,
+                &mut state.running,
+                &state.todos,
+                &state.session_rules,
+                &mut state.follow,
+            )
+        } else {
+            return;
+        };
+        if session.id.starts_with("sub-") {
             self.show_toast("This is a subagent's transcript, so it's read-only. Open a new tab (ctrl-x t) to keep working.", true, cx);
             return;
         }
         // Skills mage learned since the last turn are on offer from this one.
-        self.ws.refresh_skills();
+        ws.refresh_skills();
         // A code review only reads: it runs as the Plan agent whatever is selected.
-        let mut selection = self.selection.clone();
+        let mut selection = selected.clone();
         if let Some(name) = &local {
             selection.model = Some(name.clone());
         }
-        if self.ws.reads_only(&text) {
+        if ws.reads_only(&text) {
             selection.agent = Agent::Plan;
         }
         // The model may have been picked before discovery finished.
-        let config = match self.ws.turn_with_budget(&selection, budget) {
+        let config = match ws.turn_with_budget(&selection, budget) {
             Ok(mut config) => {
                 if local.is_some() {
                     config.system.push_str("\nAnswer this question directly from the conversation. No tools are available.");
@@ -1613,60 +1645,52 @@ impl MageView {
                     config.learning = None;
                     config.titles = false;
                 }
-                config.context_tokens = self.session.context_tokens;
-                config.hooks.set_session(&self.session.id);
-                if !config.hooks.untrusted().is_empty() && !self.hooks_warned {
-                    self.hooks_warned = true;
-                    self.show_toast(
-                        "This project has hooks that won't run until you trust them: Settings (ctrl-,) \u{2192} Project \u{2192} Project hooks",
-                        true,
-                        cx,
-                    );
-                }
+                config.context_tokens = session.context_tokens;
+                config.hooks.set_session(&session.id);
                 config
             }
             Err(error) => {
-                self.session.entries.push(Entry::User {
+                session.entries.push(Entry::User {
                     text: text.clone(),
-                    agent: self.selection.agent,
+                    agent: selected.agent,
                     skill: None,
                     images: Vec::new(),
                 });
-                self.session.entries.push(Entry::Error {
+                session.entries.push(Entry::Error {
                     text: format!("{error:#}"),
                 });
                 cx.notify();
                 return;
             }
         };
-        let (model_text, skill) = match self.ws.expand_skill(&text) {
+        let warn_hooks = !config.hooks.untrusted().is_empty() && !self.hooks_warned;
+        let (model_text, skill) = match ws.expand_skill(&text) {
             Some((expanded, name)) => (expanded, Some(name)),
             None => (text.clone(), None),
         };
         // `@agent task`: hand the task to that subagent.
-        let model_text = match self.ws.agent_mention(&model_text) {
+        let model_text = match ws.agent_mention(&model_text) {
             Some(text) => text,
             None => model_text,
         };
         // Output of `!command`s run since the last message.
-        let model_text = if self.shell_context.is_empty() {
+        let model_text = if images.is_some() || self.shell_context.is_empty() {
             model_text
         } else {
             let shells = std::mem::take(&mut self.shell_context).join("\n\n");
             format!("{shells}\n\n{model_text}")
         };
-        self.session.model_choice = ModelChoice::current(&self.selection);
-        self.session
-            .push_user(&text, model_text, self.selection.agent, skill);
-        let images = std::mem::take(&mut self.attachments);
-        self.session.attach_images(
+        session.model_choice = ModelChoice::current(&selected);
+        session.push_user(&text, model_text, selected.agent, skill);
+        let images = images.unwrap_or_else(|| std::mem::take(&mut self.attachments));
+        session.attach_images(
             images
                 .into_iter()
                 .map(|a| (a.name, a.media_type, a.data))
                 .collect(),
         );
-        crate::recovery::mark_running(&self.session.id, &crate::memory::project_key(&self.ws.cwd));
-        self.follow = true;
+        crate::recovery::mark_running(&session.id, &crate::memory::project_key(&ws.cwd));
+        *follow = true;
         self.warm_generation += 1;
 
         let (events_tx, mut events) = mpsc::unbounded_channel();
@@ -1675,22 +1699,18 @@ impl MageView {
         let (approvals_tx, mut approval_requests) = mpsc::unbounded_channel();
         let mut config = config;
         config.approvals = Some(approvals_tx);
-        config.session_rules = self.session_rules.clone();
+        config.session_rules = rules.clone();
         let asides = config.asides.clone();
         let next_step = config.next_step.clone();
         let step_settings = (!config.endpoint.runs_its_own_turns()
             && !config.hooks.checks_prompts())
         .then(|| (ModelChoice::current(&selection), config.agent));
         let mode = config.live_mode.clone();
-        let tools = self.ws.tool_context(
-            &self.session.id,
-            self.todos.clone(),
-            local.map(|_| Vec::new()),
-        );
-        let history = self.session.messages.clone();
+        let tools = ws.tool_context(&session.id, todos.clone(), local.map(|_| Vec::new()));
+        let history = session.messages.clone();
         let budget = config.budget.clone();
         crate::runtime::spawn(agent::run_turn(config, history, tools, events_tx, cancel));
-        self.running = Some(Running {
+        *running = Some(Running {
             budget,
             failed: false,
             cancel: cancel_tx,
@@ -1704,8 +1724,15 @@ impl MageView {
             compacting: None,
         });
 
+        if warn_hooks {
+            self.hooks_warned = true;
+            self.show_toast(
+                "This project has hooks that won't run until you trust them: Settings (ctrl-,) \u{2192} Project \u{2192} Project hooks",
+                true,
+                cx,
+            );
+        }
         // Events belong to the tab that started the turn, even after switching away.
-        let tab = self.tab_id;
         #[cfg(feature = "web-ui")]
         if self.web.is_some() {
             self.save_tab(tab);
@@ -1786,25 +1813,18 @@ impl MageView {
                 self.show_toast(format!("Could not save the session: {error}"), true, cx);
             }
             // A goal goes on after the turn (unless it was interrupted).
-            if let Some(goal) = self.goals.get_mut(&self.tab_id)
-                && !goal.paused
-            {
-                if goal.continuous {
-                    if let Some(text) =
-                        goal.pause_after_checkpoint(&self.session.messages, interrupted, failed)
-                    {
+            if let Some(goal) = self.goals.get_mut(&self.tab_id) {
+                match GoalStep::after_turn(goal, &self.session.messages, interrupted, failed) {
+                    Err(text) => {
                         self.session.entries.push(Entry::Notice { text });
                         let _ = self.session.save();
-                    } else if self.queued.is_empty() {
-                        self.continue_goal(budget, cx);
                     }
-                } else if interrupted {
-                    goal.paused = true;
-                    self.session.entries.push(Entry::Notice {
-                        text: "Goal paused by the interrupt: /goal resume to go on.".into(),
-                    });
-                } else if self.queued.is_empty() {
-                    self.judge_goal(budget, cx);
+                    Ok(Some(step)) if self.queued.is_empty() => {
+                        let budget =
+                            budget.unwrap_or_else(crate::providers::budget::InputBudget::new);
+                        self.run_goal_step(tab, step, budget, cx);
+                    }
+                    _ => {}
                 }
             }
             // After an interrupt the queue waits: the user may want to change course.
@@ -2443,9 +2463,9 @@ impl MageView {
                     goal.paused = false;
                     if self.running.is_none() {
                         if goal.continuous {
-                            self.continue_goal(None, cx);
+                            self.continue_goal(tab, None, cx);
                         } else {
-                            self.judge_goal(None, cx);
+                            self.judge_goal(tab, None, cx);
                         }
                     }
                 }
@@ -2479,62 +2499,94 @@ impl MageView {
                 goal.continuous = continuous;
                 if continuous {
                     self.goals.insert(tab, goal);
-                    self.continue_goal(None, cx);
+                    self.continue_goal(tab, None, cx);
                     return;
                 }
-                goal.turns = 1;
                 let prompt = goal.first_prompt();
                 self.goals.insert(tab, goal);
-                self.start_turn(prompt, cx);
+                self.start_goal_turn(tab, prompt, None, cx);
             }
         }
         cx.notify();
     }
 
-    fn continue_goal(
+    fn run_goal_step(
         &mut self,
+        tab: u64,
+        step: GoalStep,
+        budget: crate::providers::budget::InputBudget,
+        cx: &mut Context<Self>,
+    ) {
+        match step {
+            GoalStep::Continuous => self.continue_goal(tab, Some(budget), cx),
+            GoalStep::Judge => self.judge_goal(tab, Some(budget), cx),
+        }
+    }
+
+    fn goal_tab_idle(&self, tab: u64) -> bool {
+        if tab == self.tab_id {
+            self.running.is_none() && self.queued.is_empty()
+        } else {
+            self.background
+                .get(&tab)
+                .is_some_and(|state| state.running.is_none() && state.queued.is_empty())
+        }
+    }
+
+    fn goal_notice(&mut self, tab: u64, text: String) {
+        let session = if tab == self.tab_id {
+            &mut self.session
+        } else if let Some(state) = self.background.get_mut(&tab) {
+            &mut state.session
+        } else {
+            return;
+        };
+        session.entries.push(Entry::Notice { text });
+        let _ = session.save();
+    }
+
+    fn start_goal_turn(
+        &mut self,
+        tab: u64,
+        prompt: String,
         budget: Option<crate::providers::budget::InputBudget>,
         cx: &mut Context<Self>,
     ) {
-        let tab = self.tab_id;
-        let Some(goal) = self.goals.get_mut(&tab) else {
+        // Only the initial prompt may consume unsent attachments and shell output.
+        let first = tab == self.tab_id && self.goals[&tab].turns == 0;
+        self.start_selected(tab, prompt, budget, None, (!first).then(Vec::new), cx);
+        if self.goal_tab_idle(tab) {
+            if let Some(goal) = self.goals.get_mut(&tab) {
+                goal.paused = true;
+            }
+            self.goal_notice(tab, "Goal paused: the next turn could not start.".into());
+        } else if let Some(goal) = self.goals.get_mut(&tab) {
+            goal.turns += 1;
+        }
+    }
+
+    fn continue_goal(
+        &mut self,
+        tab: u64,
+        budget: Option<crate::providers::budget::InputBudget>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(goal) = self.goals.get(&tab) else {
             return;
         };
-        if !goal.continuous || goal.paused || self.running.is_some() || !self.queued.is_empty() {
+        if !goal.continuous || goal.paused || !self.goal_tab_idle(tab) {
             return;
         }
         if goal.turns >= goal.max_turns {
             let turns = goal.turns;
             self.goals.remove(&tab);
-            self.session.entries.push(Entry::Notice {
-                text: format!("Continuous goal stopped at its budget of {turns} passes."),
-            });
-            let _ = self.session.save();
+            self.goal_notice(
+                tab,
+                format!("Continuous goal stopped at its budget of {turns} passes."),
+            );
         } else {
             let prompt = goal.first_prompt();
-            // Later passes must not consume the user's unsent draft context.
-            let draft_context = (goal.turns > 0).then(|| {
-                (
-                    std::mem::take(&mut self.attachments),
-                    std::mem::take(&mut self.shell_context),
-                )
-            });
-            self.start_with_budget(prompt, budget, cx);
-            if let Some((attachments, shell_context)) = draft_context {
-                self.attachments = attachments;
-                self.shell_context = shell_context;
-            }
-            if let Some(goal) = self.goals.get_mut(&tab) {
-                if self.running.is_some() {
-                    goal.turns += 1;
-                } else {
-                    goal.paused = true;
-                    self.session.entries.push(Entry::Notice {
-                        text: "Continuous goal paused: the next pass could not start.".into(),
-                    });
-                    let _ = self.session.save();
-                }
-            }
+            self.start_goal_turn(tab, prompt, budget, cx);
         }
         cx.notify();
     }
@@ -2542,28 +2594,38 @@ impl MageView {
     /// After a turn toward a goal: asks the judge, then goes on, stops or says so.
     fn judge_goal(
         &mut self,
+        tab: u64,
         budget: Option<crate::providers::budget::InputBudget>,
         cx: &mut Context<Self>,
     ) {
-        let tab = self.tab_id;
         let Some(goal) = self.goals.get(&tab).cloned() else {
             return;
         };
-        let config = match self.ws.turn_with_budget(&self.selection, budget) {
+        let (ws, session) = if tab == self.tab_id {
+            (&self.ws, &self.session)
+        } else if let Some(state) = self.background.get(&tab) {
+            (&state.ws, &state.session)
+        } else {
+            return;
+        };
+        let config = match ws.turn_with_budget(&self.tab_selection(tab), budget) {
             Ok(config) => config,
             Err(error) => {
+                if let Some(goal) = self.goals.get_mut(&tab) {
+                    goal.paused = true;
+                }
                 self.show_toast(format!("{error:#}"), true, cx);
                 return;
             }
         };
         let budget = config.budget.clone();
-        let history = self.session.messages.clone();
-        let session = self.session.id.clone();
+        let history = session.messages.clone();
+        let session = session.id.clone();
         let task = crate::runtime::spawn(async move {
             crate::goal::judge(&config, &goal.objective, &history, &session).await
         });
         cx.spawn(async move |this, cx| {
-            let Ok(verdict) = task.await else { return };
+            let verdict = task.await.unwrap_or_else(|error| Err(error.into()));
             let _ = this.update(cx, |view, cx| {
                 view.on_goal_verdict(tab, verdict, budget, cx)
             });
@@ -2579,8 +2641,7 @@ impl MageView {
         cx: &mut Context<Self>,
     ) {
         use crate::goal::Verdict;
-        // Only for the tab in front, still idle, with the goal still set.
-        if tab != self.tab_id || self.running.is_some() {
+        if !self.goal_tab_idle(tab) {
             return;
         }
         let Some(goal) = self.goals.get_mut(&tab) else {
@@ -2608,15 +2669,14 @@ impl MageView {
                     self.goals.remove(&tab);
                     format!("Goal stopped after {turns} turns without being met.")
                 } else {
-                    goal.turns += 1;
-                    let text = format!("Goal: turn {} of {}", goal.turns, goal.max_turns);
-                    self.session.entries.push(Entry::Notice { text });
-                    self.start_with_budget(next, Some(budget), cx);
+                    let text = format!("Goal: turn {} of {}", goal.turns + 1, goal.max_turns);
+                    self.goal_notice(tab, text);
+                    self.start_goal_turn(tab, next, Some(budget), cx);
                     return;
                 }
             }
         };
-        self.session.entries.push(Entry::Notice { text: notice });
+        self.goal_notice(tab, notice);
         cx.notify();
     }
 
@@ -3786,7 +3846,35 @@ pub(super) struct TabState {
     pub draft: String,
     /// Messages waiting for the running turn to end.
     pub queued: Vec<FollowUp>,
-    continuous_budget: Option<crate::providers::budget::InputBudget>,
+}
+
+/// The next step for a goal after its turn finishes, regardless of focus.
+enum GoalStep {
+    Continuous,
+    Judge,
+}
+
+impl GoalStep {
+    fn after_turn(
+        goal: &mut crate::goal::Goal,
+        history: &[crate::providers::Message],
+        interrupted: bool,
+        failed: bool,
+    ) -> Result<Option<Self>, String> {
+        if goal.paused {
+            Ok(None)
+        } else if goal.continuous {
+            match goal.pause_after_checkpoint(history, interrupted, failed) {
+                Some(text) => Err(text),
+                None => Ok(Some(Self::Continuous)),
+            }
+        } else if interrupted {
+            goal.paused = true;
+            Err("Goal paused by the interrupt: /goal resume to go on.".into())
+        } else {
+            Ok(Some(Self::Judge))
+        }
+    }
 }
 
 impl MageView {
@@ -3809,7 +3897,6 @@ impl MageView {
             esc_armed: self.esc_armed.take(),
             draft,
             queued: std::mem::take(&mut self.queued),
-            continuous_budget: None,
         }
     }
 
@@ -3849,9 +3936,6 @@ impl MageView {
         self.input.update(cx, |input, cx| input.set_text(draft, cx));
         // A turn that ended while the tab was in the background left these waiting.
         self.send_queued(cx);
-        if let Some(budget) = tab.continuous_budget {
-            self.continue_goal(Some(budget), cx);
-        }
         cx.notify();
     }
 
@@ -3869,7 +3953,6 @@ impl MageView {
             esc_armed: None,
             draft: String::new(),
             queued: Vec::new(),
-            continuous_budget: None,
         }
     }
 
@@ -4065,17 +4148,18 @@ impl MageView {
             running.observe(&event);
         }
         if let AgentEvent::Done { interrupted, .. } = event {
+            let mut next_goal = None;
             if let Some(running) = state.running.take() {
                 state.queued.splice(0..0, running.unread());
-                if let Some(goal) = self.goals.get_mut(&tab).filter(|goal| goal.continuous) {
-                    if let Some(text) = goal.pause_after_checkpoint(
+                if let Some(goal) = self.goals.get_mut(&tab) {
+                    match GoalStep::after_turn(
+                        goal,
                         &state.session.messages,
                         interrupted,
                         running.failed,
                     ) {
-                        state.session.entries.push(Entry::Notice { text });
-                    } else if !goal.paused {
-                        state.continuous_budget = Some(running.budget);
+                        Err(text) => state.session.entries.push(Entry::Notice { text }),
+                        Ok(step) => next_goal = step.map(|step| (step, running.budget)),
                     }
                 }
             }
@@ -4083,9 +4167,15 @@ impl MageView {
             state.esc_armed = None;
             state.session.todos = state.todos.lock().unwrap().clone();
             let title = state.session.title.clone();
-            if let Err(error) = state.session.save() {
-                self.show_toast(format!("Could not save the session: {error}"), true, cx);
-            } else {
+            let save_error = state.session.save().err();
+            if let Some((step, budget)) = next_goal {
+                if state.queued.is_empty() {
+                    self.run_goal_step(tab, step, budget, cx);
+                } else {
+                    let next = state.queued.remove(0);
+                    self.start_selected(tab, next.text, None, None, Some(next.images), cx);
+                }
+            } else if save_error.is_none() {
                 let more = if state.queued.is_empty() {
                     String::new()
                 } else {
@@ -4095,6 +4185,9 @@ impl MageView {
                     )
                 };
                 self.show_toast(format!("Finished in another tab: {title}{more}"), false, cx);
+            }
+            if let Some(error) = save_error {
+                self.show_toast(format!("Could not save the session: {error}"), true, cx);
             }
             self.refresh_git(cx);
         }
@@ -5232,6 +5325,33 @@ mod open_tabs_tests {
         assert_eq!(tabs.len(), 1);
         assert_eq!(tabs[0].1, cwd);
         assert!(tabs[0].2);
+    }
+}
+
+#[cfg(test)]
+mod goal_step_tests {
+    use super::GoalStep;
+    use crate::goal::Goal;
+
+    #[test]
+    fn finished_turns_need_a_judge_unless_continuous_or_paused() {
+        let mut goal = Goal::new("finish", None);
+        assert!(matches!(
+            GoalStep::after_turn(&mut goal, &[], false, false),
+            Ok(Some(GoalStep::Judge))
+        ));
+        assert!(GoalStep::after_turn(&mut goal, &[], true, false).is_err());
+        assert!(goal.paused);
+        assert!(matches!(
+            GoalStep::after_turn(&mut goal, &[], false, false),
+            Ok(None)
+        ));
+        goal.paused = false;
+        goal.continuous = true;
+        assert!(matches!(
+            GoalStep::after_turn(&mut goal, &[], false, false),
+            Ok(Some(GoalStep::Continuous))
+        ));
     }
 }
 

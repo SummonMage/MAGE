@@ -222,6 +222,12 @@ async fn handle(
     if let Some(ms) = std::env::var("MOCK_DELAY_MS")
         .ok()
         .and_then(|v| v.parse().ok())
+        .or_else(|| {
+            // Allow the window test to switch tabs before the first turn and judge reply.
+            let prompt = request["messages"].as_array()?.last()?["content"].to_string();
+            (prompt.contains("slow tab switch check") && !prompt.contains("finish now"))
+                .then_some(2000)
+        })
     {
         tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
     }

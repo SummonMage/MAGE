@@ -784,6 +784,11 @@ Measured with the evals in `~/workspace/think` (111 personal-notes tasks; `evals
 
 ## Checked
 
+- **Desktop goal continuation across tab switches** (2026-12-27). In an isolated Xvfb window
+  with the mock provider, switched away during the first turn and again during its goal check.
+  The judge started in the background, and the next turn and final check ran without
+  returning. A continuous goal on the other tab also started its next pass without focus.
+
 - **2026-12-26 — Assist pointing and workflow guards, Linux x86_64.**
   `bash tests/assist-form.sh "$bin" ../opensky "$vision"` with an OCR-enabled
   build and the pinned models from `tests/assist-vision.sh` checked GTK/AT-SPI
@@ -890,10 +895,10 @@ Measured with the evals in `~/workspace/think` (111 personal-notes tasks; `evals
   before opt-in, unrelated speech ignored, “Hey MAGE, help” and “Hey MAGE” followed
   by “Help” both produced editable drafts, Escape rearmed the listener, and disabling
   the setting closed the stream. This did not test a physical microphone.
-- 2026-12-24: **Continuous `/goal` controls** (Linux Xvfb, GPUI debug build
+- 2026-12-27: **Continuous `/goal` controls** (Linux Xvfb, GPUI debug build
   and loopback mock provider). `bash tests/continuous-goal-window.sh` checks
   checkpoint continuation without a judge, the pass cap, a blocker and
-  resume, pause and stop during a pass, and switching away and back.
+  resume, pause and stop during a pass, and reaching the pass cap in an inactive tab.
 - 2026-12-22: **Conversation sidebar resizing** (Linux Xvfb, GPUI debug build
   and loopback mock provider). Dragged in both directions, hid and reopened
   the sidebar, and verified the width after restarting. Dragging next to a

@@ -100,13 +100,10 @@ await_value 1 count_entry 'Pause after this checkpoint.'
 unchanged 7
 echo 'PASS: Pause lets the active pass finish but does not schedule another.'
 
-submit '/goal continuous say: Continue when the tab is selected.'
+submit '/goal continuous say: Continue in the background.'
 await_value 8 requests
 xdotool key ctrl+shift+x t
-await_value 1 count_entry 'Continue when the tab is selected.'
-unchanged 8
-xdotool key ctrl+shift+x 1
-await_value 3 count_entry 'Continue when the tab is selected.'
+await_value 3 count_entry 'Continue in the background.'
 await_value 2 count_entry 'Continuous goal stopped at its budget of 3 passes.'
 unchanged 10
-echo 'PASS: The next pass waits for the tab to be selected again.'
+echo 'PASS: The goal reaches its pass limit without returning to its tab.'

@@ -361,13 +361,67 @@ fn enter_delivers_a_pasted_image_with_the_next_tool_result() {
 
 #[cfg(target_os = "linux")]
 fn check_step_delivery(paste_image: bool) {
-    struct Process(std::process::Child);
-    impl Drop for Process {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
+    with_window(|env, display, input| {
+        check_window_delivery(env, display, input, paste_image);
+    });
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "Requires Xvfb, xdotool and a Vulkan driver for the GPUI window."]
+fn goal_survives_switching_tabs_during_the_turn_and_judgment() {
+    with_window(|env, _, input| {
+        let wait_for = |count| {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while env.requests().len() < count {
+                assert!(Instant::now() < deadline, "missing goal request {count}");
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        };
+        input(&["type", "--delay", "10", "/goal say: slow tab switch check"]);
+        input(&["key", "Return"]);
+        // The judge must start in the background. Switch away again during its reply.
+        wait_for(1);
+        input(&["key", "ctrl+shift+x", "t"]);
+        wait_for(2);
+        input(&["key", "ctrl+shift+x", "1"]);
+        input(&["key", "ctrl+shift+x", "2"]);
+        // The mock calls a tool on the follow-up before the second goal check.
+        wait_for(5);
+        let requests = env.requests();
+        assert!(requests[2].contains("finish now"));
+        assert!(requests[4].contains("USER: finish now"));
+
+        // The second tab still has focus. Leave its continuous goal running there.
+        input(&[
+            "type",
+            "--delay",
+            "10",
+            "/goal continuous say: slow tab switch check",
+        ]);
+        input(&["key", "Return"]);
+        wait_for(6);
+        input(&["key", "ctrl+shift+x", "1"]);
+        wait_for(7);
+        let requests = env.requests();
+        assert!(requests[6].contains("previous checkpoint"));
+        assert!(!requests[6].contains("finish now"));
+    });
+}
+
+#[cfg(target_os = "linux")]
+struct Process(std::process::Child);
+
+#[cfg(target_os = "linux")]
+impl Drop for Process {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
     }
+}
+
+#[cfg(target_os = "linux")]
+fn with_window(check: impl FnOnce(&Env, &str, &dyn Fn(&[&str]))) {
     let env = Env::new("queued");
     std::fs::write(env.root.join("config/config.toml"), "auto_title = false\n").unwrap();
     // Ask Xvfb for an unused display. Never send input to the desktop.
@@ -422,6 +476,11 @@ fn check_step_delivery(paste_image: bool) {
         "windowfocus",
     ]);
     std::thread::sleep(Duration::from_secs(1));
+    check(&env, &display, &input);
+}
+
+#[cfg(target_os = "linux")]
+fn check_window_delivery(env: &Env, display: &str, input: &dyn Fn(&[&str]), paste_image: bool) {
     let send = |text: &str| {
         input(&["type", "--delay", "10", text]);
         input(&["key", "Return"]);
@@ -451,7 +510,7 @@ fn check_step_delivery(paste_image: bool) {
             Command::new("xclip")
                 .args(["-selection", "clipboard", "-t", "image/png", "-quiet", "-i"])
                 .arg(file)
-                .env("DISPLAY", &display)
+                .env("DISPLAY", display)
                 .spawn()
                 .unwrap(),
         );
