@@ -64,7 +64,8 @@ over the limit. This setting doesn't measure
 your remaining weekly quota or limit output tokens.
 
 When earlier turns reach about 12,000 tokens, MAGE keeps excerpts of recent dialogue
-and the full new request. It omits old tool activity, reasoning and attachments
+and the full new request. It reserves space for user instructions before including
+assistant updates. It omits old tool activity, reasoning and attachments
 without asking a model for a summary. Histories containing a provider’s signed
 compaction block keep that block and skip this local step. The transcript stays
 visible, but you may need to repeat older details. During a turn, the default trimming threshold is
@@ -74,6 +75,11 @@ MAGE can also compact early if three consecutive requests in the
 same turn each report at least 96,000 uncached input tokens. One cold request doesn't
 trigger it. Set the provider’s `uncached_compact_at` to change the threshold, or to `0` to
 disable this extra trigger.
+
+When a Responses model sends only commentary or a partial answer, MAGE asks it to
+continue up to twice in a row. If you explicitly ask it to keep going until the work
+is complete and it reports unfinished work, MAGE can ask it to follow through once.
+These requests count toward the same step and usage limits as other requests.
 
 For a model MAGE doesn't know, set its context window size so these limits work:
 

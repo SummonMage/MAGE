@@ -1089,6 +1089,74 @@ fn gpt_models_edit_with_apply_patch() {
 }
 
 #[test]
+fn responses_carries_progress_through_to_the_final_answer() {
+    let env = Env::new("responses-progress");
+    std::fs::write(
+        env.root.join("config/config.toml"),
+        "[provider.custom]\nresponses = true\n",
+    )
+    .unwrap();
+    let events = env.run(
+        &steps(json!([
+            "commentary:Checking the directory.",
+            "partial_answer:One thing left.",
+            ["list", {}],
+            "final_answer:Finished."
+        ])),
+        &[],
+    );
+    assert_eq!(results(&events).len(), 1);
+    let requests = env.requests();
+    assert_eq!(requests.len(), 4);
+    let last: Value = serde_json::from_str(&requests[3]).unwrap();
+    let phases: Vec<_> = last["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|i| i["phase"].as_str())
+        .collect();
+    assert_eq!(phases, ["commentary", "partial_answer"]);
+    assert!(
+        events
+            .iter()
+            .any(|event| event.to_string().contains("Finished."))
+    );
+}
+
+#[test]
+fn responses_checks_an_incomplete_final_only_when_asked_to_finish() {
+    for (instruction, count) in [
+        ("Do not stop until this is complete.", 2),
+        ("Report status.", 1),
+    ] {
+        let env = Env::new("responses-finish");
+        std::fs::write(
+            env.root.join("config/config.toml"),
+            "[provider.custom]\nresponses = true\n",
+        )
+        .unwrap();
+        let script = steps(json!([
+            "final_answer:Acceptance remains incomplete.",
+            "final_answer:Acceptance remains incomplete."
+        ]));
+        env.run(&format!("{instruction}\n{script}"), &[]);
+        assert_eq!(env.requests().len(), count, "{instruction}");
+    }
+}
+
+#[test]
+fn responses_repeated_commentary_has_a_limit() {
+    let env = Env::new("responses-limit");
+    std::fs::write(
+        env.root.join("config/config.toml"),
+        "[provider.custom]\nresponses = true\n",
+    )
+    .unwrap();
+    env.run(&steps(json!(vec!["commentary:Working."; 6])), &[]);
+    assert_eq!(env.requests().len(), 3);
+}
+
+#[test]
 fn gpt_on_the_responses_api_patches_freeform_and_keeps_its_reasoning() {
     let env = Env::new("responses");
     // The mock stands in for OpenAI: use the Responses API with it.

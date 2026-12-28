@@ -100,7 +100,10 @@ fn index_text(data: &str) -> Option<(String, String)> {
     let mut parts = Vec::new();
     for part in &message.parts {
         match part {
-            crate::providers::Part::Text { text } if !text.trim().is_empty() => {
+            crate::providers::Part::Text { text }
+            | crate::providers::Part::PhasedText { text, .. }
+                if !text.trim().is_empty() =>
+            {
                 parts.push(text.trim().to_owned())
             }
             crate::providers::Part::ToolUse { name, input, .. } => {

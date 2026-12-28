@@ -440,7 +440,9 @@ fn input_parts(history: &[Message], new_from: usize, with_context: bool) -> Vec<
     for message in history[new_from..].iter().filter(|m| m.role == Role::User) {
         for part in &message.parts {
             match part {
-                Part::Text { text } => parts.push(json!({"type": "text", "text": text})),
+                Part::Text { text } | Part::PhasedText { text, .. } => {
+                    parts.push(json!({"type": "text", "text": text}))
+                }
                 Part::Image { media_type, data } => parts.push(json!({
                     "type": "image", "base64Data": data, "mediaType": media_type,
                 })),

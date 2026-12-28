@@ -268,6 +268,12 @@ a loopback learning review. Keep the scripted tasks fixed when comparing version
 
 ## Providers (needs an account or key)
 
+- [ ] **Responses progress and final answers.** The local mock covers phase replay and
+  bounded continuation. With permission, try a multi-step ChatGPT task that emits
+  commentary before a tool call. Check that progress stays in the transcript, the
+  next request carries the original phases, and the final answer ends the turn.
+  Resume after compaction and check that the model can still identify the instruction.
+
 - [ ] **`nova-code` interleaved reasoning (live service).** Ask for a long coding
   explanation with reasoning on. Watch for a thought between parts of a word or
   sentence. Check that the answer reads continuously, the thought expands, and

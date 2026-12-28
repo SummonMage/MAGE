@@ -696,6 +696,8 @@ pub(crate) async fn turn_loop(
 
     // Hooks for the start of a session and for the prompt.
     let prompt = history.last().map(|m| m.text()).unwrap_or_default();
+    let mut finish_requested = requests_completion(&prompt);
+    let mut progress_retries = 0;
     let mut added = Vec::new();
     if history.len() == 1 {
         let outcome = config
@@ -1047,6 +1049,14 @@ pub(crate) async fn turn_loop(
         if !final_reply {
             new_input |= config.next_step.deliver(history, events, append);
         }
+        if new_input {
+            // Later instructions can change the requested stopping point.
+            finish_requested = history
+                .last()
+                .and_then(|m| user_instructions(m).next_back())
+                .is_some_and(requests_completion);
+            progress_retries = 0;
+        }
         if std::mem::take(&mut new_input) && can_upload {
             let incoming = tripo_references(history);
             if !incoming.is_empty() && incoming != references {
@@ -1294,7 +1304,26 @@ pub(crate) async fn turn_loop(
                 let _ = events.send(AgentEvent::Message(message));
                 continue;
             }
-            // Flag an unfinished reply without paying to replay the entire prompt.
+            // A completed stream can end with an intermediate assistant message.
+            // Recheck an explicit finish request once even if the model labels
+            // its report final. Never override a refusal or a forced last step.
+            if !final_reply && !offered.is_empty() && completion.stop == StopReason::EndTurn {
+                let progress = ends_in_progress(&completion.message);
+                let answer = completion.message.text();
+                let check_finish = finish_requested && reports_unfinished_work(&answer);
+                if (progress && progress_retries < 2) || (!progress && check_finish) {
+                    if progress {
+                        progress_retries += 1;
+                    } else {
+                        finish_requested = false;
+                    }
+                    let message = Message::user_text(CONTINUE_WORK);
+                    history.push(message.clone());
+                    let _ = events.send(AgentEvent::Message(message));
+                    continue;
+                }
+            }
+            // Flag other unfinished replies without paying to replay the entire prompt.
             if unkept_promise(&completion.message.text()).is_some() {
                 let _ = events.send(AgentEvent::Notice(
                     "The model described a next step but stopped without calling a tool.".into(),
@@ -1353,6 +1382,7 @@ pub(crate) async fn turn_loop(
                 _ => return Ok(()),
             }
         }
+        progress_retries = 0;
         // Truncated tool input can't be trusted; ask for the call again.
         if completion.stop == StopReason::MaxTokens {
             let results = calls
@@ -2178,7 +2208,9 @@ pub fn estimate_tokens(history: &[Message]) -> u64 {
         .iter()
         .flat_map(|m| &m.parts)
         .map(|p| match p {
-            Part::Text { text } | Part::Thinking { text, .. } => text.len(),
+            Part::Text { text } | Part::PhasedText { text, .. } | Part::Thinking { text, .. } => {
+                text.len()
+            }
             Part::ToolUse { input, .. } => input.to_string().len(),
             Part::ToolResult { content, .. } => content.len(),
             Part::Compaction { content, .. } => content.len(),
@@ -2188,6 +2220,30 @@ pub fn estimate_tokens(history: &[Message]) -> u64 {
         })
         .sum();
     (chars / 4) as u64
+}
+
+const DIGEST_HEADER: &str = "[Earlier conversation excerpts follow. Old tool activity and attachments were omitted to save input tokens.]";
+
+/// A prompt is normally the first part. Follow-ups can also be appended to
+/// tool results, alongside context that isn't a user instruction.
+fn user_instructions(message: &Message) -> impl DoubleEndedIterator<Item = &str> {
+    message
+        .parts
+        .iter()
+        .enumerate()
+        .filter_map(move |(i, part)| {
+            let Part::Text { text } = part else {
+                return None;
+            };
+            (message.role == Role::User
+                && (i == 0
+                    || text.starts_with("<user_message>")
+                    || text.starts_with("<user_aside>"))
+                && text != DIGEST_HEADER
+                && text != CONTINUE_WORK
+                && !text.trim().is_empty())
+            .then_some(text.as_str())
+        })
 }
 
 /// For a long session, keep a local digest of completed turns. Preserve
@@ -2208,33 +2264,70 @@ fn compact_completed_turns(history: &[Message]) -> Option<Vec<Message>> {
         return None;
     }
     let mut kept = Vec::new();
-    let mut remaining = 16_000usize;
-    for message in prior.iter().rev() {
-        // A user message starts with the prompt. Later parts include injected context.
-        let text = match message.role {
-            Role::User => match message.parts.first() {
-                Some(Part::Text { text }) => text.clone(),
-                _ => continue,
-            },
-            Role::Assistant => message.text(),
-        };
-        if text.trim().is_empty() {
-            continue;
+    // Reserve room for instructions before selecting assistant updates. Put
+    // everything back in chronological order, even across multiple compactions.
+    let mut remaining = 10_000usize;
+    for (i, message) in prior.iter().enumerate().rev() {
+        for prompt in user_instructions(message).rev() {
+            let text = tools::truncate_middle(prompt, remaining.min(6000));
+            remaining = remaining.saturating_sub(text.len() + 64);
+            kept.push((i, Message::user_text(text)));
+            if remaining < 256 {
+                break;
+            }
         }
-        let text = tools::truncate_middle(&text, remaining.min(6000));
-        remaining = remaining.saturating_sub(text.len() + 64);
-        kept.push(Message {
-            role: message.role,
-            parts: vec![Part::Text { text }],
-        });
         if remaining < 256 {
             break;
         }
     }
-    kept.push(Message::user_text("[Earlier conversation excerpts follow. Old tool activity and attachments were omitted to save input tokens.]"));
+    remaining += 6000;
+    for (i, message) in prior.iter().enumerate().rev() {
+        if message.role != Role::Assistant {
+            continue;
+        }
+        let mut parts = Vec::new();
+        for part in message.parts.iter().rev() {
+            let (Part::Text { text } | Part::PhasedText { text, .. }) = part else {
+                continue;
+            };
+            if text.trim().is_empty() {
+                continue;
+            }
+            let text = tools::truncate_middle(text, remaining.min(6000));
+            remaining = remaining.saturating_sub(text.len() + 64);
+            parts.push(match part {
+                Part::PhasedText { phase, .. } => Part::PhasedText {
+                    text,
+                    phase: *phase,
+                },
+                _ => Part::Text { text },
+            });
+            if remaining < 256 {
+                break;
+            }
+        }
+        if !parts.is_empty() {
+            parts.reverse();
+            kept.push((
+                i,
+                Message {
+                    role: Role::Assistant,
+                    parts,
+                },
+            ));
+        }
+        if remaining < 256 {
+            break;
+        }
+    }
     kept.reverse();
-    kept.push(current.clone());
-    Some(kept)
+    kept.sort_by_key(|(i, _)| *i);
+    Some(
+        std::iter::once(Message::user_text(DIGEST_HEADER))
+            .chain(kept.into_iter().map(|(_, m)| m))
+            .chain(std::iter::once(current.clone()))
+            .collect(),
+    )
 }
 
 /// Asks the model for a summary of `history` and returns the history that replaces
@@ -2248,7 +2341,7 @@ pub async fn compact(
     // The newest plain user message, when the turn has only just begun.
     let latest_request = history
         .last()
-        .filter(|m| m.role == Role::User)
+        .filter(|m| user_instructions(m).next().is_some())
         .and_then(|m| {
             let has_results = m.parts.iter().any(|p| matches!(p, Part::ToolResult { .. }));
             (!has_results).then(|| m.text())
@@ -2358,7 +2451,7 @@ pub async fn compact(
             }
         }
     }
-    let recent = recent_exchange(history, 6_000);
+    let recent = compaction_tail(history, latest_request.is_some());
     Ok((
         vec![Message::user_text(format!(
             "This conversation was compacted to save context. Summary of everything so far:\n\n{summary}\n\n\
@@ -2371,6 +2464,25 @@ pub async fn compact(
 /// A summary under 4% of a session of 8k tokens or more is too thin to work from.
 fn too_short(summary_tokens: u64, session_tokens: u64) -> bool {
     session_tokens >= 8_000 && summary_tokens * 25 < session_tokens
+}
+
+/// Don't let a long run of tool results displace the instruction it was following.
+fn compaction_tail(history: &[Message], includes_latest: bool) -> String {
+    let mut recent = recent_exchange(history, 6_000);
+    if !includes_latest
+        && let Some(prompt) = history
+            .iter()
+            .rev()
+            .flat_map(|m| user_instructions(m).rev())
+            .next()
+        && !recent.contains(prompt)
+    {
+        recent.insert_str(
+            0,
+            &format!("[user] {}\n", tools::truncate_middle(prompt, 6000)),
+        );
+    }
+    recent
 }
 
 /// The end of the conversation as plain text, newest last, at most about `limit`
@@ -2386,7 +2498,7 @@ fn recent_exchange(history: &[Message], limit: usize) -> String {
         };
         for part in message.parts.iter().rev() {
             let line = match part {
-                Part::Text { text } if !text.trim().is_empty() => {
+                Part::Text { text } | Part::PhasedText { text, .. } if !text.trim().is_empty() => {
                     format!("[{who}] {}", text.trim())
                 }
                 Part::ToolUse { name, input, .. } => format!("[assistant called {name}] {input}"),
@@ -2902,6 +3014,64 @@ fn misquoted(history: &[Message], answer: &str) -> Option<String> {
 const LOOP_WARN: usize = 3;
 const LOOP_REFUSE: usize = 5;
 
+const CONTINUE_WORK: &str = "Check the latest user instructions against the work actually done. \
+    Continue any remaining requested work you can do now, using tools. Do not treat a milestone \
+    or checked-off plan as completion. Respect all approvals and limits. If finished, or if \
+    blocked on a specific prerequisite you cannot resolve, give the final answer and say which.";
+
+fn ends_in_progress(message: &Message) -> bool {
+    use crate::providers::MessagePhase;
+    message.parts.iter().rev().find_map(|part| match part {
+        Part::PhasedText { phase, .. } => Some(*phase != MessagePhase::FinalAnswer),
+        Part::Text { .. } => Some(false),
+        _ => None,
+    }) == Some(true)
+}
+
+fn requests_completion(prompt: &str) -> bool {
+    let prompt = prompt.to_ascii_lowercase().replace('’', "'");
+    [
+        "don't stop",
+        "do not stop",
+        "keep going until",
+        "continue until",
+        "finish all of",
+    ]
+    .iter()
+    .any(|phrase| prompt.contains(phrase))
+}
+
+fn reports_unfinished_work(answer: &str) -> bool {
+    let promise = unkept_promise(answer).is_some();
+    let answer = answer.trim().to_ascii_lowercase();
+    !answer.ends_with('?')
+        && ![
+            "blocked by",
+            "blocked on",
+            "need your",
+            "requires your",
+            "cannot proceed",
+            "need approval",
+            "need permission",
+            "no remaining work",
+            "no work remains",
+        ]
+        .iter()
+        .any(|phrase| answer.contains(phrase))
+        && (promise
+            || [
+                "remains incomplete",
+                "still incomplete",
+                "still outstanding",
+                "not yet complete",
+                "not finished",
+                "work remains",
+                "remaining work",
+            ]
+            .iter()
+            .any(|phrase| answer.contains(phrase)))
+}
+
 /// The promise a reply ends on when it says it's about to do something ("I'll run the
 /// tests now.") rather than finishing; such a reply should have made a tool call.
 fn unkept_promise(text: &str) -> Option<String> {
@@ -3300,6 +3470,59 @@ mod tests {
             rx.try_recv(),
             Ok(AgentEvent::Injected { append: true, .. })
         ));
+    }
+
+    #[test]
+    fn progress_and_tool_chatter_do_not_displace_the_instruction() {
+        use crate::providers::MessagePhase;
+        let mut history = vec![Message::user_text("Finish the port. Do not stop.")];
+        history.push(Message {
+            role: Role::User,
+            parts: vec![
+                Part::ToolResult {
+                    id: "tool".into(),
+                    content: "old result".into(),
+                    is_error: false,
+                },
+                Part::Text {
+                    text: "<user_message>\nKeep the tests offline.\n</user_message>".into(),
+                },
+            ],
+        });
+        for _ in 0..40 {
+            history.push(Message {
+                role: Role::Assistant,
+                parts: vec![Part::PhasedText {
+                    text: "update ".repeat(500),
+                    phase: MessagePhase::Commentary,
+                }],
+            });
+        }
+        history.push(Message::user_text(CONTINUE_WORK));
+        let tail = compaction_tail(&history, false);
+        assert!(tail.contains("Keep the tests offline."));
+        history.push(Message::user_text("What did I say?"));
+        let digest = compact_completed_turns(&history).unwrap();
+        assert_eq!(digest[1].text(), "Finish the port. Do not stop.");
+        assert!(digest[2].text().contains("Keep the tests offline."));
+        assert!(ends_in_progress(&digest[3]));
+        assert_eq!(digest.last().unwrap().text(), "What did I say?");
+        assert!(!digest.iter().any(|m| m.text().contains(CONTINUE_WORK)));
+    }
+
+    #[test]
+    fn follow_through_respects_questions_and_blockers() {
+        assert!(requests_completion("Finish all of it. Don’t stop."));
+        assert!(!requests_completion("Tell me what remains."));
+        assert!(reports_unfinished_work(
+            "Checks passed. Acceptance remains incomplete."
+        ));
+        assert!(reports_unfinished_work("I'll run the tests now."));
+        assert!(!reports_unfinished_work("There is no remaining work."));
+        assert!(!reports_unfinished_work(
+            "Work remains. I need your approval."
+        ));
+        assert!(!reports_unfinished_work("Still incomplete. Should I stop?"));
     }
 
     #[test]

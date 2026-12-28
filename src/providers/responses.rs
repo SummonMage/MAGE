@@ -140,6 +140,10 @@ pub(crate) fn body(request: &ChatRequest<'_>) -> Value {
                                 }));
                             }
                         }
+                        Part::PhasedText { text, phase } => input.push(json!({
+                            "type": "message", "role": "assistant", "phase": phase,
+                            "content": [{"type": "output_text", "text": text}],
+                        })),
                         Part::Text { text } if !text.is_empty() => input.push(json!({
                             "role": "assistant",
                             "content": [{"type": "output_text", "text": text}],
@@ -441,7 +445,10 @@ async fn read_stream(
                     .filter_map(|c| c["text"].as_str())
                     .collect();
                 if !text.is_empty() {
-                    parts.push(Part::Text { text });
+                    parts.push(match serde_json::from_value(item["phase"].clone()) {
+                        Ok(phase) => Part::PhasedText { text, phase },
+                        Err(_) => Part::Text { text },
+                    });
                 }
             }
             "function_call" => {

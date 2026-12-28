@@ -588,8 +588,10 @@ fn messages_json(messages: &[Message], model: &str) -> Vec<Value> {
 
 fn part_json(part: &Part) -> Option<Value> {
     Some(match part {
-        Part::Text { text } if text.is_empty() => return None,
-        Part::Text { text } => json!({"type": "text", "text": text}),
+        Part::Text { text } | Part::PhasedText { text, .. } if text.is_empty() => return None,
+        Part::Text { text } | Part::PhasedText { text, .. } => {
+            json!({"type": "text", "text": text})
+        }
         Part::Image { media_type, data } => json!({
             "type": "image",
             "source": {"type": "base64", "media_type": media_type, "data": data},

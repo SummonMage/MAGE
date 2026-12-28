@@ -39,12 +39,26 @@ pub enum Role {
     Assistant,
 }
 
+/// The Responses API distinguishes progress updates from the final answer.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MessagePhase {
+    Commentary,
+    PartialAnswer,
+    FinalAnswer,
+}
+
 /// One piece of a message.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Part {
     Text {
         text: String,
+    },
+    /// Responses needs the original phase back on each assistant message.
+    PhasedText {
+        text: String,
+        phase: MessagePhase,
     },
     /// An image the user attached (base64), for models that read images.
     Image {
@@ -108,7 +122,7 @@ impl Message {
         self.parts
             .iter()
             .filter_map(|part| match part {
-                Part::Text { text } => Some(text.as_str()),
+                Part::Text { text } | Part::PhasedText { text, .. } => Some(text.as_str()),
                 _ => None,
             })
             .collect::<Vec<_>>()

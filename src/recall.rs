@@ -183,7 +183,9 @@ fn render(message: &Message) -> String {
     let mut parts = Vec::new();
     for part in &message.parts {
         match part {
-            Part::Text { text } if !text.trim().is_empty() => parts.push(text.trim().to_owned()),
+            Part::Text { text } | Part::PhasedText { text, .. } if !text.trim().is_empty() => {
+                parts.push(text.trim().to_owned())
+            }
             Part::ToolUse { name, input, .. } => {
                 parts.push(format!("[tool] {}", crate::tools::title(name, input)))
             }

@@ -364,6 +364,7 @@ fn scripted_step(first_user: Option<&str>, done: usize, last: Option<&str>) -> O
         seen += width;
     }
     Some(match current {
+        Some(Value::String(text)) => Plan::Answer(text),
         Some(step) if step.get(0).is_some_and(Value::is_array) => {
             Plan::Calls(step.as_array().unwrap().iter().filter_map(one).collect())
         }
@@ -553,8 +554,17 @@ fn responses(request: &Value) -> Vec<String> {
         .and_then(|i| i["output"].as_str())
         .map(str::to_owned);
     let first_user = scripted.map(|i| text_of(&input[i]));
-    let plan = scripted_step(first_user.as_deref(), done, last_output.as_deref())
-        .unwrap_or_else(|| Plan::Answer("Hello from the mock Responses API.".into()));
+    // A phased answer consumes a script step without producing a tool result.
+    let updates = input[anchor..]
+        .iter()
+        .filter(|item| item["role"] == "assistant" && item["phase"].is_string())
+        .count();
+    let plan = scripted_step(
+        first_user.as_deref(),
+        done + updates,
+        last_output.as_deref(),
+    )
+    .unwrap_or_else(|| Plan::Answer("Hello from the mock Responses API.".into()));
     let event = |value: Value| {
         format!(
             "event: {}\ndata: {value}\n\n",
@@ -576,14 +586,26 @@ fn responses(request: &Value) -> Vec<String> {
         Plan::Call { name, input } => vec![(name, input)],
         Plan::Calls(calls) => calls,
         Plan::Answer(text) => {
-            for word in words(&text) {
+            let (phase, text) = match text.split_once(':') {
+                Some((phase @ ("commentary" | "partial_answer" | "final_answer"), text)) => {
+                    (Some(phase), text)
+                }
+                _ => (None, text.as_str()),
+            };
+            for word in words(text) {
                 out.push(event(
                     json!({"type": "response.output_text.delta", "output_index": 1, "delta": word}),
                 ));
             }
-            out.push(event(json!({"type": "response.output_item.done", "output_index": 1, "item": {
+            let mut item = json!({
                 "type": "message", "role": "assistant", "content": [{"type": "output_text", "text": text}]
-            }})));
+            });
+            if let Some(phase) = phase {
+                item["phase"] = json!(phase);
+            }
+            out.push(event(
+                json!({"type": "response.output_item.done", "output_index": 1, "item": item}),
+            ));
             Vec::new()
         }
     };

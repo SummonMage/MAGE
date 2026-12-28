@@ -241,7 +241,9 @@ async fn run_once(
     for message in history[new_from..].iter().filter(|m| m.role == Role::User) {
         for part in &message.parts {
             match part {
-                Part::Text { text } => content.push(json!({"type": "text", "text": text})),
+                Part::Text { text } | Part::PhasedText { text, .. } => {
+                    content.push(json!({"type": "text", "text": text}))
+                }
                 Part::Image { media_type, data } => content.push(json!({
                     "type": "image",
                     "source": {"type": "base64", "media_type": media_type, "data": data},
@@ -628,7 +630,9 @@ pub fn transcript(messages: &[Message]) -> String {
         for part in &message.parts {
             let line = match (message.role, part) {
                 (Role::User, Part::Text { text }) => format!("User: {text}"),
-                (Role::Assistant, Part::Text { text }) => format!("Assistant: {text}"),
+                (Role::Assistant, Part::Text { text } | Part::PhasedText { text, .. }) => {
+                    format!("Assistant: {text}")
+                }
                 (_, Part::ToolUse { name, input, .. }) => {
                     format!("[tool call: {}]", crate::tools::title(name, input))
                 }

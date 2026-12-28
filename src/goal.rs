@@ -129,7 +129,7 @@ fn latest_turn(history: &[Message], limit: usize) -> String {
     for message in &history[start..] {
         for part in &message.parts {
             match part {
-                Part::Text { text } if !text.trim().is_empty() => {
+                Part::Text { text } | Part::PhasedText { text, .. } if !text.trim().is_empty() => {
                     let who = if message.role == Role::User {
                         "USER"
                     } else {
