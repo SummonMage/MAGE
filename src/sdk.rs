@@ -29,6 +29,100 @@ pub(crate) fn embedded() -> bool {
     EMBEDDED.try_with(|_| ()).is_ok()
 }
 
+/// Send one tool-free message through a configured API provider. Relative image
+/// paths are resolved against `cwd`. Dropping this future drops the HTTP stream.
+pub async fn configured_turn(
+    cwd: &std::path::Path,
+    defaults: &crate::settings::Defaults,
+    prompt: &str,
+    images: &[PathBuf],
+    mut on_text: impl FnMut(&str),
+) -> Result<String> {
+    use crate::providers::{ChatRequest, Part, Registry, StreamEvent};
+    use base64::Engine;
+
+    let cwd = cwd.canonicalize()?;
+    let config = crate::config::Config::load(&cwd)?;
+    let registry = Registry::load(&config);
+    let model_ref = defaults
+        .model
+        .clone()
+        .or_else(|| std::env::var("MAGE_MODEL").ok())
+        .or_else(|| config.model.clone())
+        .or_else(|| {
+            crate::state::State::load()
+                .model
+                .filter(|m| registry.resolve(m).is_ok())
+        })
+        .or_else(|| registry.default_model())
+        .ok_or_else(|| anyhow::anyhow!("No model configured"))?;
+    let (provider, model) = registry.resolve(&model_ref)?;
+    ensure!(
+        !provider.endpoint.runs_its_own_turns(),
+        "Choose an API provider for tool-free turns, not a CLI"
+    );
+    let mut message = Message::user_text(prompt);
+    for path in images {
+        let path = cwd.join(path);
+        let media_type = match path
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
+            Some("png") => "image/png",
+            Some("jpg" | "jpeg") => "image/jpeg",
+            Some("webp") => "image/webp",
+            Some("gif") => "image/gif",
+            _ => anyhow::bail!("{} isn't a PNG, JPEG, WebP or GIF image", path.display()),
+        };
+        let bytes = tokio::fs::read(&path)
+            .await
+            .map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?;
+        message.parts.push(Part::Image {
+            media_type: media_type.into(),
+            data: base64::engine::general_purpose::STANDARD.encode(bytes),
+        });
+    }
+    let request = ChatRequest {
+        budget: None,
+        model: &model,
+        system: match defaults.agent {
+            tools::Agent::Plan => "Plan only. Explain the approach without implementing it.",
+            tools::Agent::Build => "Produce the requested result directly. No tools are available.",
+        },
+        messages: &[message],
+        tools: &[],
+        effort: defaults.effort,
+        max_tokens: config.max_tokens.unwrap_or(64_000),
+        compaction: false,
+        clear_tool_results_at: None,
+        web_search: false,
+        sampling: registry.caps(&model_ref).sampling(),
+    };
+    let client = crate::workspace::http_client()?;
+    // The provider sink must be Send, but the host callback need not be. Poll
+    // both here rather than spawning a task that could outlive the caller.
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let complete = EMBEDDED.scope((), async move {
+        let mut sink = move |event| {
+            if let StreamEvent::Text(text) = event {
+                let _ = tx.send(text);
+            }
+        };
+        provider
+            .endpoint
+            .complete(&client, request, &mut sink)
+            .await
+    });
+    let (reply, ()) = tokio::join!(complete, async {
+        while let Some(text) = rx.recv().await {
+            on_text(&text);
+        }
+    });
+    Ok(reply?.message.text())
+}
+
 /// Local audio adapters never fall back to the desktop OpenAI account.
 #[cfg(feature = "voice")]
 pub async fn transcribe(settings: &VoiceSettings, wav: &std::path::Path) -> Result<String> {

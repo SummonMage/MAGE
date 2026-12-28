@@ -17,6 +17,51 @@ async fn provider() -> String {
 }
 
 #[tokio::test]
+async fn configured_turn_streams_one_tool_free_image_request() {
+    use mage_core::settings::{Agent, Defaults, Effort};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    tokio::spawn(mock::serve(listener, Some(tx)));
+    let cwd = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    std::fs::create_dir(&cwd).unwrap();
+    std::fs::write(
+        cwd.join("mage.toml"),
+        format!(
+            "[provider.testhost]\nkind='openai'\nauth='none'\nbase_url='http://{addr}/v1'\nresponses=true\nmodels=['mock']\n"
+        ),
+    )
+    .unwrap();
+    image::RgbImage::new(1, 1)
+        .save(cwd.join("ref.png"))
+        .unwrap();
+    let defaults = Defaults {
+        model: Some("testhost/mock".into()),
+        agent: Agent::Plan,
+        effort: Effort::High,
+    };
+    let mut streamed = String::new();
+    let reply = mage_core::configured_turn(
+        &cwd,
+        &defaults,
+        r#"steps: ["hello host"]"#,
+        &["ref.png".into()],
+        |delta| streamed.push_str(delta),
+    )
+    .await;
+    std::fs::remove_dir_all(cwd).unwrap();
+    assert_eq!(reply.unwrap(), "hello host");
+    assert_eq!(streamed, "hello host");
+    let body = rx.try_recv().unwrap().body;
+    assert!(rx.try_recv().is_err());
+    assert!(body["tools"].is_null() || body["tools"] == json!([]));
+    assert_eq!(body["reasoning"]["effort"], "high");
+    assert!(body.to_string().contains("Plan only"));
+    assert!(body.to_string().contains("data:image/png;base64,"));
+}
+
+#[tokio::test]
 async fn embedded_turns_are_isolated_and_restorable() {
     let mage = Mage::builder()
         .workspace(".")
