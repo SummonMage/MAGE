@@ -390,7 +390,7 @@ pub fn specs() -> Vec<crate::providers::ToolSpec> {
         ),
         spec(
             "git_commit",
-            "Commit to git with this message. The user always approves the commit first. Commits what's staged; \
+            "Commit to git with this message. Commits what's staged; \
              with `all`, also every modified tracked file (new files must be staged with `git add` first).",
             json!({"type": "object", "properties": {
                 "message": {"type": "string", "description": "The full commit message: a short subject line, a blank line, then the body if needed."},

@@ -534,8 +534,8 @@ fn starts_with_words(command: &str, prefix: &str) -> bool {
 /// The rule offered by "allow for this session": the command's program and
 /// subcommand (`cargo test *`), a folder, or an MCP server.
 pub fn suggest_rule(tool: &str, input: &Value, root: &Path, cwd: &Path) -> String {
-    // Commits always ask, so there's no rule to offer.
-    if tool == "git_commit" {
+    // An allow rule cannot skip commit approval outside YOLO mode.
+    if matches!(tool, "git_commit" | "hg_commit") {
         return String::new();
     }
     if let Some(server) = tool
@@ -774,9 +774,8 @@ impl Policy {
         if self.mode == Mode::Review && matches!(tool, "edit" | "write" | "multiedit") {
             return Decision::Ask("review mode: you approve each change".into());
         }
-        // Commits are never automatic, not even in YOLO mode.
-        if matches!(tool, "git_commit" | "hg_commit") {
-            return Decision::Ask("commits always ask first".into());
+        if matches!(tool, "git_commit" | "hg_commit") && !self.yolo() {
+            return Decision::Ask("commits need approval outside YOLO mode".into());
         }
         // Generating media costs money: ask, unless a rule allows it (or in YOLO mode).
         if matches!(tool, "generate_image" | "generate_video")
@@ -1375,6 +1374,42 @@ mod tests {
             p.check("mcp__github__create_issue", &json!({})),
             Decision::Allow
         );
+    }
+
+    #[test]
+    fn commits_require_approval_even_with_allow_rules_in_normal_mode() {
+        let p = policy(PermissionsConfig {
+            allow: vec!["git_commit".into(), "hg_commit".into()],
+            ..Default::default()
+        });
+        for tool in ["git_commit", "hg_commit"] {
+            assert!(matches!(p.check(tool, &json!({})), Decision::Ask(_)));
+        }
+    }
+
+    #[cfg(feature = "yolo")]
+    #[test]
+    fn yolo_allows_commits_unless_a_rule_intervenes() {
+        let mut p = policy(PermissionsConfig::default());
+        p.mode = Mode::Yolo;
+        for tool in ["git_commit", "hg_commit"] {
+            assert_eq!(p.check(tool, &json!({})), Decision::Allow);
+        }
+
+        let mut p = policy(PermissionsConfig {
+            ask: vec!["git_commit".into()],
+            deny: vec!["hg_commit".into()],
+            ..Default::default()
+        });
+        p.mode = Mode::Yolo;
+        assert!(matches!(
+            p.check("git_commit", &json!({})),
+            Decision::Ask(_)
+        ));
+        assert!(matches!(
+            p.check("hg_commit", &json!({})),
+            Decision::Deny(_)
+        ));
     }
 
     #[cfg(feature = "yolo")]

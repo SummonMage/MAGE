@@ -71,7 +71,7 @@ They run in the sandbox with the repository's command-running settings switched 
 The sidebar shows the branch, commits ahead and behind, and the number of changed files.
 
 **Mercurial.** In an `hg` repository the model gets `hg_status`, `hg_diff`, `hg_log`
-and `hg_show` instead (read-only, Plan too), and `hg_commit`, which always asks; they
+and `hg_show` instead (read-only, Plan too), and `hg_commit`, which follows Git's approval policy. They
 run in the sandbox with `HGPLAIN` set. The sidebar shows the branch and changes, and
 the project root is where `.hg` is.
 
@@ -102,8 +102,8 @@ a time or token estimate. Set it before starting the goal.
 `1h30m`) while MAGE is open and the tab is idle; `/loop stop` ends it.
 
 **`/commit`** asks the model to read the diff and the repository's log, then draft a
-message in the same style. The commit itself always waits for you on the approval card,
-even in YOLO mode, and it never happens in headless runs.
+message in the same style. Git and Mercurial commits require approval outside YOLO mode.
+In YOLO mode they run without prompting, even headlessly, unless an ask or deny rule applies.
 
 ## Code intelligence
 

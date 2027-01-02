@@ -400,7 +400,7 @@ impl Workspace {
     pub fn expand_skill(&self, input: &str) -> Option<(String, String)> {
         let rest = input.strip_prefix('/')?;
         let (name, args) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
-        // Built-in: `/commit [hint]` drafts a commit for the user to approve.
+        // Built-in: `/commit [hint]` drafts a message and calls git_commit.
         if name == "commit" && self.skill("commit").is_none() {
             let hint = match args.trim() {
                 "" => String::new(),
@@ -593,7 +593,7 @@ Commit the current changes to git.
 then a blank line and a body explaining what changed and why, if that isn't obvious. \
 If nothing is staged, set `all: true` to commit the modified tracked files. If there are new untracked files \
 that clearly belong in the commit, say so instead of committing, since git_commit doesn't add new files.
-Don't change any files. The user approves the commit before it happens; if they deny it, ask what they'd like changed.";
+Don't change any files. If the user denies the commit, ask what they'd like changed.";
 
 /// The HTTP client every request goes through. Building it fails when the system has
 /// no CA certificates (a bare container, say); say so instead of a bare "builder error".

@@ -284,11 +284,7 @@ pub(super) const COMMANDS: &[(&str, &str, &[&str])] = &[
         &[],
     ),
     ("export-memory", "Export memories to .mage/MEMORY.md", &[]),
-    (
-        "commit",
-        "Commit: the model drafts a message from the diff, you approve",
-        &[],
-    ),
+    ("commit", "Commit with a message drafted from the diff", &[]),
     (
         "learn",
         "Learn: turn what this session worked out into a skill: /learn [what to keep]",

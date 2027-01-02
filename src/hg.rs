@@ -1,5 +1,5 @@
 //! Mercurial tools, for projects in an `hg` repository: status, diff, log and show,
-//! plus a commit tool that always asks first, like the git ones. They run in the
+//! plus a commit tool with the same approval policy as Git. They run in the
 //! sandbox like shell commands, with `HGPLAIN` set so the user's aliases, pager and
 //! colors stay out of the output.
 
@@ -272,7 +272,7 @@ pub fn specs() -> Vec<crate::providers::ToolSpec> {
         ),
         spec(
             "hg_commit",
-            "Commit the working copy's changes with a message. The user approves every commit. `all` also adds \
+            "Commit the working copy's changes with a message. `all` also adds \
              new files and forgets missing ones.",
             json!({"type": "object", "properties": {
                 "message": {"type": "string"}, "all": {"type": "boolean"}

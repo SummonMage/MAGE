@@ -35,9 +35,7 @@ pub(crate) fn descriptions(specs: &mut [ToolSpec]) {
             }
             "git_log" => "Recent commits, optionally by path or from ref.",
             "git_show" => "Show a commit and patch (default HEAD).",
-            "git_commit" => {
-                "Commit staged changes with user approval. all also includes unstaged tracked changes."
-            }
+            "git_commit" => "Commit staged changes. all also includes unstaged tracked changes.",
             #[cfg(feature = "code-index")]
             "symbols" => "Outline a source file with line ranges.",
             #[cfg(feature = "code-index")]

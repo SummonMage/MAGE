@@ -736,9 +736,9 @@ Measured with the evals in `~/workspace/think` (111 personal-notes tasks; `evals
 
 - [ ] **Switching mode during a turn applies at once**: the running turn (and its
   subagents) uses the new mode from its next tool call, sandbox included, and an
-  approval already waiting is allowed if the new mode would allow it (commits and
-  scheduled jobs still ask). Check: start a turn in normal mode, wait for an approval
-  card, type `/yolo`, and see the card go and the command run; then `/normal` and see
+  approval already waiting is allowed if the new mode would allow it (scheduled jobs
+  still ask). Check: in a disposable repo in normal mode, run `/commit`, wait for the
+  approval card, type `/yolo`, and see the card go and the commit run; then `/normal` and see
   the next risky command ask again.
 
 - [ ] **YOLO mode skips the sandbox**: commands run unsandboxed in YOLO (not with a
