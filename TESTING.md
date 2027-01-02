@@ -313,6 +313,8 @@ a loopback learning review. Keep the scripted tasks fixed when comparing version
   model ID and the `nova` alias. Try low, minimal and max effort; verify minimal
   disables thinking and max uses xhigh. Compare tokens and retries with a build
   from before the tuning.
+- [ ] **Grok Build account**: In Settings → Providers → Grok Build, choose Sign in with Grok,
+  finish the browser login and confirm Check sign-in reports success without starting a chat.
 - [ ] **Antigravity, Grok Build and Muse Code providers** (`antigravity/`, `grok-build/`,
   `muse/`). Built from the published protocols (ACP v1; Muse Code's MSP 1.4 docs) and
   checked only against scripted fakes in the e2e tests: installing the real programs
@@ -784,6 +786,9 @@ Measured with the evals in `~/workspace/think` (111 personal-notes tasks; `evals
 
 ## Checked
 
+- **Grok Build settings** (2027-01-02). In an isolated Xvfb window with a mock `grok`,
+  checked the signed-out and signed-in messages. Sign in with Grok ran `grok login`.
+  Check sign-in used ACP initialization and authentication without sending a prompt.
 - **Desktop goal continuation across tab switches** (2026-12-27). In an isolated Xvfb window
   with the mock provider, switched away during the first turn and again during its goal check.
   The judge started in the background, and the next turn and final check ran without

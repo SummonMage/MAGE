@@ -101,6 +101,17 @@ struct Agent {
 }
 
 impl AcpEndpoint {
+    /// Check the saved login without creating a session or sending a prompt.
+    pub async fn check_sign_in(&self) -> anyhow::Result<String> {
+        let mut sink: EventSink<'_> = &mut |_| {};
+        let mut collect = Collect {
+            text: String::new(),
+            sink: &mut sink,
+        };
+        self.start(&std::env::current_dir()?, &mut collect).await?;
+        Ok(format!("Signed in to {}.", self.name))
+    }
+
     async fn start<H: Handler>(
         &self,
         cwd: &std::path::Path,

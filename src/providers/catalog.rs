@@ -139,6 +139,15 @@ pub fn entry(id: &str) -> Entry {
     local_entry(id)
 }
 
+#[cfg(all(test, feature = "cloud"))]
+#[test]
+fn grok_build_uses_the_cli_instead_of_server_fields() {
+    let grok = entry("grok-build");
+    assert!(grok.fields.is_empty());
+    assert_eq!(grok.sign_in.unwrap().command, ["grok", "login"]);
+    assert!(entry("xai").fields.iter().any(|f| f.field == Field::ApiKey));
+}
+
 #[cfg(feature = "cloud")]
 fn cloud_entry(id: &str) -> Option<Entry> {
     Some(match id {
@@ -160,6 +169,19 @@ fn cloud_entry(id: &str) -> Option<Entry> {
                 ),
             ],
             sign_in: None,
+            regions: vec![],
+        },
+        "grok-build" => Entry {
+            group: Group::Api,
+            blurb: "Sign in through Grok Build to use your X subscription. If you already ran \
+                    `grok login`, check your sign-in, then pick Grok Build → default.",
+            links: vec![("Install Grok Build", "https://docs.grok.com/build/overview")],
+            fields: vec![],
+            sign_in: Some(SignIn {
+                label: "Sign in with Grok",
+                command: &["grok", "login"],
+                install_url: "https://docs.grok.com/build/overview",
+            }),
             regions: vec![],
         },
         "chatgpt" => Entry {

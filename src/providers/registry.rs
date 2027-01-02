@@ -105,6 +105,12 @@ pub async fn test_connection(
     model: Option<&str>,
     client: &reqwest::Client,
 ) -> anyhow::Result<String> {
+    if id == "grok-build" && config.kind.as_deref() == Some("acp") {
+        return crate::acp::known(id)
+            .ok_or_else(|| anyhow::anyhow!("{}", crate::acp::install_hint(id)))?
+            .check_sign_in()
+            .await;
+    }
     let endpoint = build(id, config).map_err(|e| anyhow::anyhow!("{e}"))?;
     let mut list_error = None;
     match &endpoint {

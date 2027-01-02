@@ -135,6 +135,10 @@ them becomes the default model on its own.
 | `grok-build` | Grok Build (`grok`), [install](https://docs.grok.com/build/overview) | The X Subscription | ACP (`grok agent stdio`) |
 | `muse` | Muse Code (`muse`), [install](https://dev.meta.ai/docs/muse-code) | A Muse Code subscription | its session protocol (`muse serve`) |
 
+For Grok Build, open **Settings → Providers → Grok Build** and choose **Sign in with Grok**.
+If you already ran `grok login`, choose **Check sign-in** instead. This checks your saved
+login without sending a prompt. Pick `grok-build/default` in the model picker.
+
 They work like the Claude Code provider: the program does the work with its own tools,
 its steps show in MAGE, its permission requests get MAGE's rules and approval card (MAGE's
 sandbox doesn't cover them, so in normal mode anything not allowed by a rule asks), and

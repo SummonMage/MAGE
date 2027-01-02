@@ -426,6 +426,9 @@ impl ProvidersDialog {
             return;
         }
         let form = self.form.as_ref().unwrap();
+        if form.id == "grok-build" {
+            return;
+        }
         let is_new = form.id == NEW;
         if is_new
             && self
@@ -573,9 +576,15 @@ impl ProvidersDialog {
             return;
         }
         let (id, config) = self.form_config(cx);
+        let grok = id == "grok-build";
         let model = config.models.first().cloned();
         self.busy = true;
-        self.set_status("Testing the connection…", Tone::Busy, cx);
+        let status = if grok {
+            "Checking Grok sign-in…"
+        } else {
+            "Testing the connection…"
+        };
+        self.set_status(status, Tone::Busy, cx);
         let client = self.http.clone();
         let task = crate::runtime::spawn(async move {
             test_connection(&id, &config, model.as_deref(), &client).await
@@ -585,6 +594,7 @@ impl ProvidersDialog {
             let _ = this.update(cx, |dialog, cx| {
                 dialog.busy = false;
                 match result {
+                    Ok(Ok(message)) if grok => dialog.set_status(message, Tone::Good, cx),
                     Ok(Ok(message)) => dialog.set_status(
                         format!("{message} Press Save to keep it."),
                         Tone::Good,
@@ -640,7 +650,17 @@ impl ProvidersDialog {
         let install = sign_in.install_url;
         let program = args[0].clone();
         let task = crate::runtime::spawn(async move {
-            crate::procs::tokio_command(&args[0])
+            let mut command = if args[0] == "grok" {
+                let Some(grok) = crate::acp::known("grok-build") else {
+                    return Err(std::io::ErrorKind::NotFound.into());
+                };
+                let mut command = crate::procs::tokio_command(grok.program);
+                command.env_remove("XAI_API_KEY");
+                command
+            } else {
+                crate::procs::tokio_command(&args[0])
+            };
+            command
                 .args(&args[1..])
                 .stdin(std::process::Stdio::null())
                 .output()
@@ -1027,13 +1047,10 @@ impl Render for ProvidersDialog {
             }
 
             let busy = self.busy;
-            let mut buttons = div()
-                .flex()
-                .flex_row()
-                .flex_wrap()
-                .gap(px(10.))
-                .pt(px(4.))
-                .child(
+            let grok = form.id == "grok-build";
+            let mut buttons = div().flex().flex_row().flex_wrap().gap(px(10.)).pt(px(4.));
+            if !grok {
+                buttons = buttons.child(
                     button(
                         "save",
                         if form.id == NEW { "Add server" } else { "Save" },
@@ -1042,20 +1059,26 @@ impl Render for ProvidersDialog {
                         !busy,
                     )
                     .on_click(cx.listener(|this, _, window, cx| this.save(window, cx))),
-                )
-                .child(
-                    button("test", "Test connection", Some("ctrl-t"), false, !busy)
-                        .on_click(cx.listener(|this, _, _, cx| this.test(cx))),
                 );
+            }
+            let label = if grok {
+                "Check sign-in"
+            } else {
+                "Test connection"
+            };
+            buttons = buttons.child(
+                button("test", label, Some("ctrl-t"), false, !busy)
+                    .on_click(cx.listener(|this, _, _, cx| this.test(cx))),
+            );
             if let Some(sign_in) = &form.entry.sign_in {
                 buttons = buttons.child(
-                    button("sign-in", sign_in.label, None, false, !busy)
+                    button("sign-in", sign_in.label, None, grok, !busy)
                         .on_click(cx.listener(|this, _, _, cx| this.sign_in(cx))),
                 );
             }
             let removable = form.id != NEW
                 && (config::has_saved_key(&form.id) || self.config.provider.contains_key(&form.id));
-            if removable {
+            if removable && !grok {
                 buttons = buttons.child(
                     button("forget", "Disconnect", None, false, !busy)
                         .on_click(cx.listener(|this, _, window, cx| this.disconnect(window, cx))),
@@ -1181,8 +1204,9 @@ impl Render for ProvidersDialog {
                     .text_size(theme::SMALL_SIZE)
                     .text_color(theme::text_soft())
                     .child("↑↓ choose")
-                    .child("enter / tab edit")
-                    .child("enter save")
+                    .when(self.selected_id() != "grok-build", |d| {
+                        d.child("enter / tab edit").child("enter save")
+                    })
                     .child("ctrl-t test")
                     .child("esc back"),
             )
