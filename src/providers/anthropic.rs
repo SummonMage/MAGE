@@ -301,6 +301,7 @@ impl AnthropicEndpoint {
                 let effort = match request.effort {
                     Effort::Default => None,
                     Effort::Minimal => Some("low"),
+                    Effort::Ultra => Some("max"),
                     other => Some(other.as_str()),
                 };
                 if let Some(effort) = effort {
@@ -313,7 +314,7 @@ impl AnthropicEndpoint {
                     Effort::Low => Some(4_096),
                     Effort::Medium => Some(10_000),
                     Effort::High => Some(24_000),
-                    Effort::XHigh | Effort::Max => Some(32_000),
+                    Effort::XHigh | Effort::Max | Effort::Ultra => Some(32_000),
                 };
                 if let Some(budget) = budget {
                     max_tokens = max_tokens.max(budget + 8_192);
@@ -968,6 +969,21 @@ mod tests {
         assert_eq!(body["model"], "claude-opus-5-5");
         assert_eq!(body["thinking"]["type"], "adaptive");
         assert_eq!(body["output_config"]["effort"], "xhigh");
+        let ultra = endpoint.body(&request(
+            "claude-opus-5-5",
+            &messages,
+            &tools,
+            Effort::Ultra,
+        ));
+        assert_eq!(ultra["output_config"]["effort"], "max");
+        let older = endpoint.body(&request(
+            "claude-sonnet-4-5",
+            &messages,
+            &tools,
+            Effort::Ultra,
+        ));
+        assert_eq!(older["thinking"]["budget_tokens"], 32_000);
+        assert!(older.get("output_config").is_none());
         assert_eq!(body["fallbacks"], "default");
         assert_eq!(body["tools"][0]["eager_input_streaming"], true);
         let assistant = &body["messages"][1]["content"];

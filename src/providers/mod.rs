@@ -150,10 +150,12 @@ pub enum Effort {
     High,
     XHigh,
     Max,
+    /// Use the model's multi-agent effort and proactively delegate independent work.
+    Ultra,
 }
 
 impl Effort {
-    pub const ALL: [Effort; 7] = [
+    pub const ALL: [Effort; 8] = [
         Effort::Default,
         Effort::Minimal,
         Effort::Low,
@@ -161,6 +163,7 @@ impl Effort {
         Effort::High,
         Effort::XHigh,
         Effort::Max,
+        Effort::Ultra,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -172,6 +175,7 @@ impl Effort {
             Effort::High => "high",
             Effort::XHigh => "xhigh",
             Effort::Max => "max",
+            Effort::Ultra => "ultra",
         }
     }
 

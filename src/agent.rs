@@ -504,8 +504,19 @@ pub(crate) fn turn_specs(
         specs.push(crate::delegate::message_agent_spec());
     }
     tools::compact::descriptions(&mut specs);
+    if config.effort == Effort::Ultra
+        && config.team_link.is_none()
+        && let Some(task) = specs.iter_mut().find(|s| s.name == "task")
+    {
+        task.description.push(' ');
+        task.description.push_str(ULTRA_DELEGATION);
+    }
     specs
 }
+
+pub(crate) const ULTRA_DELEGATION: &str = "Proactively delegate independent work to parallel subagents when it will help. \
+    Keep the critical path local, give each agent a distinct scope, and verify and integrate their results before answering. \
+    Work directly on simple tasks and respect any user limits on delegation.";
 
 const TRIPO_IMAGE: &str = "Generate the requested concept first with generate_image. Use the user's chosen image_model. \
     Pass image_model for a requested service. Keep the configured default otherwise. OpenAI requires an API key. Local requires an OpenAI-compatible image endpoint. \

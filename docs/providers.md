@@ -170,7 +170,7 @@ Self-hosted or extra providers go in the config file:
 ```toml
 # ~/.config/mage/config.toml   (project overrides: .mage/config.toml or mage.toml)
 model = "anthropic/claude-opus-5-5"
-effort = "high"            # default, minimal, low, medium, high, xhigh, max
+effort = "high"            # default, minimal, low, medium, high, xhigh, max, ultra
 agent = "build"            # build or plan
 theme = "dark"             # dark, light, or a theme in ~/.config/mage/themes
 instructions = ["~/notes/house-style.md"]
@@ -198,6 +198,16 @@ Effort is sent the way each provider takes it:
 - **OpenRouter:** `reasoning.effort`.
 
 Choose it with `-e`, `ctrl-t`, `ctrl-x e` or `/effort`.
+
+**Ultra** (`/effort ultra` or `-e ultra`) asks the model to delegate independent work
+in parallel when the task tool is available. It can cost more because subagents make
+their own requests. It does not change permissions or require agents for simple tasks.
+Choose **max** for reasoning alone.
+
+Ultra is a MAGE mode, not a literal API value. Like Codex, it uses `xhigh` for
+GPT-6.3 Astra's multi-agent work and `max` for GPT-6 Sol. Adaptive Claude models
+and Claude Code use `max`; older Claude models use their highest thinking budget.
+Other providers use MAGE's existing high-end effort mapping, not a new API level.
 
 On the first-party Anthropic API, Claude Opus 5.5, Opus 5, Fable 5.1 and Sonnet 5.5
 requests ask for the server-side refusal fallback (`fallbacks: "default"`).

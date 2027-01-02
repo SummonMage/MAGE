@@ -268,6 +268,10 @@ a loopback learning review. Keep the scripted tasks fixed when comparing version
 
 ## Providers (needs an account or key)
 
+- [ ] **Ultra on live providers.** With permission, compare `/effort ultra` and
+  `/effort max` on GPT-6.3 Astra and Claude Opus with two independent subtasks.
+  Check the accepted effort, delegation and final synthesis. The local mock checks
+  request bodies, not whether a live model chooses to delegate.
 - [ ] **Responses progress and final answers.** The local mock covers phase replay and
   bounded continuation. With permission, try a multi-step ChatGPT task that emits
   commentary before a tool call. Check that progress stays in the transcript, the
@@ -794,6 +798,10 @@ Measured with the evals in `~/workspace/think` (111 personal-notes tasks; `evals
   The judge started in the background, and the next turn and final check ran without
   returning. A continuous goal on the other tab also started its next pass without focus.
 
+- **2026-12-27 — Ultra effort, Linux x86_64.** Selected Ultra from `/effort` in
+  a private Xvfb window. The saved session retained `ultra` and the mock received
+  `xhigh` for GPT-6.3 Astra. CLI tests checked the task description and wire
+  effort on Responses, Chat Completions and Anthropic Messages.
 - **2026-12-26 — Assist pointing and workflow guards, Linux x86_64.**
   `bash tests/assist-form.sh "$bin" ../opensky "$vision"` with an OCR-enabled
   build and the pinned models from `tests/assist-vision.sh` checked GTK/AT-SPI

@@ -48,7 +48,7 @@ fn effort(effort: Effort) -> Option<&'static str> {
         Effort::Medium => Some("medium"),
         Effort::High => Some("high"),
         Effort::XHigh => Some("xhigh"),
-        Effort::Max => Some("max"),
+        Effort::Max | Effort::Ultra => Some("max"),
     }
 }
 

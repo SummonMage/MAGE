@@ -59,7 +59,7 @@ fn effort_flag(effort: Effort) -> Option<&'static str> {
         Effort::Medium => Some("medium"),
         Effort::High => Some("high"),
         Effort::XHigh => Some("xhigh"),
-        Effort::Max => Some("max"),
+        Effort::Max | Effort::Ultra => Some("max"),
     }
 }
 
@@ -257,6 +257,9 @@ async fn run_once(
     }
 
     let mut command = endpoint.command(&ctx.cwd, &config.model, config.effort);
+    if config.effort == Effort::Ultra {
+        command.args(["--append-system-prompt", crate::agent::ULTRA_DELEGATION]);
+    }
     command.args(["--permission-prompt-tool", "stdio"]);
     command.args([
         "--permission-mode",
@@ -669,6 +672,11 @@ pub fn transcript(messages: &[Message]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ultra_uses_the_cli_maximum() {
+        assert_eq!(effort_flag(Effort::Ultra), Some("max"));
+    }
 
     #[test]
     fn a_transcript_names_who_said_what() {

@@ -1148,6 +1148,62 @@ fn gpt_models_edit_with_apply_patch() {
 }
 
 #[test]
+fn ultra_uses_provider_effort_and_only_prompts_for_delegation_when_selected() {
+    for (kind, responses, model, effort, expected) in [
+        ("openai", true, "gpt-6.3-astra", "ultra", "xhigh"),
+        ("openai", true, "gpt-6.3-astra", "max", "max"),
+        ("openai", false, "gpt-6-sol", "ultra", "max"),
+        ("anthropic", false, "claude-opus-5-5", "ultra", "max"),
+    ] {
+        let env = Env::new("ultra");
+        std::fs::write(
+            env.root.join("config/config.toml"),
+            format!(
+                "[provider.localtest]\nkind='{kind}'\nauth='none'\nbase_url='{}'\nresponses={responses}\nmodels=['{model}']\n",
+                mock_url()
+            ),
+        )
+        .unwrap();
+        let reply = env
+            .command_with(
+                &format!("localtest/{model}"),
+                "say: hello",
+                &["--effort", effort],
+            )
+            .output()
+            .unwrap();
+        assert!(
+            reply.status.success(),
+            "{}",
+            String::from_utf8_lossy(&reply.stderr)
+        );
+        let request: Value = serde_json::from_str(&env.requests()[0]).unwrap();
+        let actual = if responses {
+            &request["reasoning"]["effort"]
+        } else if kind == "anthropic" {
+            &request["output_config"]["effort"]
+        } else {
+            &request["reasoning_effort"]
+        };
+        assert_eq!(actual, expected, "{model} at {effort}");
+        let task = request["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tool| tool.get("function").unwrap_or(tool))
+            .find(|tool| tool["name"] == "task")
+            .unwrap();
+        assert_eq!(
+            task["description"]
+                .as_str()
+                .unwrap()
+                .contains("Proactively delegate"),
+            effort == "ultra"
+        );
+    }
+}
+
+#[test]
 fn responses_carries_progress_through_to_the_final_answer() {
     let env = Env::new("responses-progress");
     std::fs::write(

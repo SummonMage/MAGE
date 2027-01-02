@@ -205,7 +205,7 @@ impl OpenAiEndpoint {
             Effort::Minimal => "none",
             Effort::Low => "low",
             Effort::Default | Effort::Medium | Effort::High => "high",
-            Effort::XHigh | Effort::Max => "xhigh",
+            Effort::XHigh | Effort::Max | Effort::Ultra => "xhigh",
         })
     }
 
@@ -290,6 +290,7 @@ impl OpenAiEndpoint {
                     .collect(),
             );
         }
+        let model = request.model.rsplit('/').next().unwrap_or(request.model);
         let effort = self
             .qwen4_effort(request.model, request.effort)
             .or(match request.effort {
@@ -297,7 +298,10 @@ impl OpenAiEndpoint {
                 Effort::Minimal => Some("minimal"),
                 Effort::Low => Some("low"),
                 Effort::Medium => Some("medium"),
-                Effort::High | Effort::XHigh | Effort::Max => Some("high"),
+                Effort::XHigh | Effort::Max | Effort::Ultra if model.starts_with("gpt-") => {
+                    super::responses::effort(model, request.effort)
+                }
+                Effort::High | Effort::XHigh | Effort::Max | Effort::Ultra => Some("high"),
             });
         if let Some(effort) = effort {
             match &self.reasoning {
@@ -1030,6 +1034,7 @@ mod tests {
             (Effort::High, "high"),
             (Effort::XHigh, "xhigh"),
             (Effort::Max, "xhigh"),
+            (Effort::Ultra, "xhigh"),
         ] {
             let body = tuned("Nova-code", url, false, effort);
             assert_eq!(body["reasoning_effort"], level);

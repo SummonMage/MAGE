@@ -455,7 +455,7 @@ impl MageView {
                 key: "effort",
                 section: "Agent",
                 title: if self.settings_only { "Default reasoning effort" } else { "Reasoning effort" },
-                help: "How hard the model thinks before it answers. More effort is slower and costs more.",
+                help: "Higher effort costs more. Ultra also asks the model to delegate independent work in parallel.",
                 control: Control::Choices(choices("effort")),
             },
             Row {

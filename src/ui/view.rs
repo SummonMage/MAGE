@@ -3358,8 +3358,9 @@ impl MageView {
             "Fast, light reasoning",
             "Balanced",
             "Thorough",
-            "Very thorough (Claude)",
-            "Maximum (Claude)",
+            "Very thorough",
+            "Maximum reasoning",
+            "Deep reasoning and parallel agents (higher cost)",
         ];
         Effort::ALL
             .iter()

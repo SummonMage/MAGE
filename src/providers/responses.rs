@@ -42,13 +42,16 @@ fn reasoning_item(id: &str, encrypted: &str) -> String {
     json!({"id": id, "encrypted_content": encrypted}).to_string()
 }
 
-fn effort(model: &str, effort: Effort) -> Option<&'static str> {
+pub(super) fn effort(model: &str, effort: Effort) -> Option<&'static str> {
     let model = model.rsplit('/').next().unwrap_or(model);
     // Later GPTs use low rather than minimal for the smallest reasoning budget.
     // Don't force reasoning on models whose default can be none.
     let version = model.strip_prefix("gpt-").and_then(|s| s.split('-').next());
     let modern = matches!(version, Some("5.2" | "5.3" | "5.4" | "5.5"));
     let original = matches!(model, "gpt-5" | "gpt-5-mini" | "gpt-5-nano" | "gpt-5-codex");
+    let supports_max = matches!(version, Some("5.6" | "daybreak"))
+        || model.starts_with("gpt-6")
+        || model == "codex-auto-review";
     let low_floor =
         modern || version == Some("5.1") || model.contains("codex") || model.starts_with("gpt-6");
     match effort {
@@ -60,8 +63,28 @@ fn effort(model: &str, effort: Effort) -> Option<&'static str> {
         Effort::Minimal => Some("minimal"),
         Effort::Low => Some("low"),
         Effort::Medium => Some("medium"),
-        Effort::XHigh | Effort::Max if modern || model == "gpt-5.1-codex-max" => Some("xhigh"),
-        Effort::High | Effort::XHigh | Effort::Max => Some("high"),
+        // Codex's catalog specifies a multi-agent budget for these models.
+        // Otherwise Ultra uses the highest ordinary level the model supports.
+        Effort::Ultra
+            if matches!(
+                model,
+                "gpt-6.3-astra"
+                    | "gpt-6.2-sol"
+                    | "gpt-6.2-astra"
+                    | "gpt-6-astra"
+                    | "gpt-6.1-sol"
+                    | "gpt-6.1-terra"
+            ) =>
+        {
+            Some("xhigh")
+        }
+        Effort::Ultra | Effort::Max if supports_max => Some("max"),
+        Effort::XHigh | Effort::Max | Effort::Ultra
+            if modern || supports_max || model == "gpt-5.1-codex-max" =>
+        {
+            Some("xhigh")
+        }
+        Effort::High | Effort::XHigh | Effort::Max | Effort::Ultra => Some("high"),
     }
 }
 
@@ -530,6 +553,16 @@ mod tests {
         assert_eq!(effort("gpt-5.4-pro", Effort::Low), Some("medium"));
         assert_eq!(effort("gpt-5.3-codex", Effort::XHigh), Some("xhigh"));
         assert_eq!(effort("gpt-5.1", Effort::Max), Some("high"));
+        assert_eq!(
+            effort("chatgpt/gpt-6.3-astra", Effort::Ultra),
+            Some("xhigh")
+        );
+        assert_eq!(effort("gpt-6.3-astra", Effort::Max), Some("max"));
+        assert_eq!(effort("gpt-6.3-astra", Effort::XHigh), Some("xhigh"));
+        assert_eq!(effort("gpt-6-sol", Effort::Ultra), Some("max"));
+        assert_eq!(effort("gpt-5.6-terra", Effort::Ultra), Some("max"));
+        assert_eq!(effort("gpt-5.5", Effort::Ultra), Some("xhigh"));
+        assert_eq!(effort("gpt-5.1", Effort::Ultra), Some("high"));
         assert_eq!(effort("gpt-6.3-astra", Effort::Minimal), Some("low"));
     }
 

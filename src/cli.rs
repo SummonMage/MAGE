@@ -147,7 +147,7 @@ fn common(ctx: &Context) -> flag_rs::Result<Common> {
         .map(|e| {
             Effort::parse(e).ok_or_else(|| {
                 flag_rs::Error::Validation(format!(
-                    "unknown effort '{e}' (default, minimal, low, medium, high, xhigh, max)"
+                    "unknown effort '{e}' (default, minimal, low, medium, high, xhigh, max, ultra)"
                 ))
             })
         })
@@ -242,7 +242,7 @@ fn build_cli(mode: Arc<Mutex<Option<Mode>>>) -> flag_rs::Command {
                 .short('m')
                 .usage("Model as provider/model, e.g. anthropic/claude-opus-5-5, ollama/qwen3")
                 .completion(complete_models),
-            Flag::choice("effort", &["default", "minimal", "low", "medium", "high", "xhigh", "max"])
+            Flag::choice("effort", &Effort::ALL.map(Effort::as_str))
                 .short('e')
                 .usage("Reasoning effort"),
             Flag::choice("agent", &["build", "plan"])
